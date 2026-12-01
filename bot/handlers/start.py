@@ -1,5 +1,6 @@
 from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
@@ -98,7 +99,14 @@ def back_kb(target: str = "menu:main") -> InlineKeyboardMarkup:
 
 
 @router.message(CommandStart(), F.chat.type == "private")
-async def cmd_start(message: Message, bot: Bot, config: Config):
+async def cmd_start(message: Message, bot: Bot, config: Config, command: CommandObject, state: FSMContext):
+    if command.args == "esgram_admin":
+        if not config.esgram_owner_id or message.from_user.id != config.esgram_owner_id:
+            await message.answer("Эта панель доступна только владельцу Esgram.")
+            return
+        from .admin import cmd_admin
+        await cmd_admin(message, config, state)
+        return
     me = await bot.me()
     await message.answer(MAIN_TEXT, reply_markup=main_kb(me.username,
                                                          message.from_user.id in config.admin_ids))

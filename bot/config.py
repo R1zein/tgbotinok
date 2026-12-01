@@ -49,6 +49,7 @@ class Config:
     stt_max_seconds: int = 300
     stt_model_dir: str = "data/whisper"
     stt_timeout: int = 240
+    esgram_owner_id: int = 0
 
     @property
     def ai_configured(self) -> bool:
@@ -68,9 +69,13 @@ def load_config() -> Config:
         int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x
     )
     api_id = os.getenv("API_ID", "").strip()
+    owner = _int("ESGRAM_OWNER_ID", 0)
+    if not 0 <= owner <= 2**63 - 1:
+        raise ValueError("Invalid ESGRAM_OWNER_ID")
     return Config(
         bot_token=token,
-        admin_ids=admins,
+        admin_ids=admins | {owner} if owner else admins,
+        esgram_owner_id=owner,
         db_path=os.getenv("DB_PATH", "data/bot.db"),
         api_id=int(api_id) if api_id else None,
         api_hash=os.getenv("API_HASH", "").strip() or None,

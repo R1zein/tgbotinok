@@ -1,5 +1,6 @@
 """Apply Esgram UI to the pinned Telegram Android checkout before building."""
 from pathlib import Path
+import os
 import subprocess
 import re
 import sys
@@ -14,6 +15,14 @@ ui = src / "java/org/telegram/ui"
 # Keep credentials out of the tracked Android sources. Gradle generates BuildConfig.
 build_vars = src / "java/org/telegram/messenger/BuildVars.java"
 definitions = build_vars.read_text(encoding="utf8")
+owner_id = os.getenv("ESGRAM_OWNER_ID", "0").strip() or "0"
+if not re.fullmatch(r"0|[1-9][0-9]{0,18}", owner_id) or int(owner_id) > 2**63 - 1:
+    raise SystemExit("Invalid ESGRAM_OWNER_ID")
+owner_field = "    public static final long ESGRAM_OWNER_ID = " + owner_id + "L;"
+if "public static final long ESGRAM_OWNER_ID" in definitions:
+    definitions = re.sub(r"    public static final long ESGRAM_OWNER_ID = \d+L;", owner_field, definitions)
+else:
+    definitions = definitions.replace("public class BuildVars {", "public class BuildVars {\n" + owner_field)
 for field, java_type in [("APP_ID", "int"), ("APP_HASH", "String")]:
     pattern = rf"(public static {java_type} {field} = )[^;]+;"
     definitions, count = re.subn(pattern, rf"\g<1>BuildConfig.ESGRAM_{field};", definitions)
@@ -66,6 +75,16 @@ insert(ui / "DialogsActivity.java", '''        if (!onlySelect && folderId == 0)
                     .setMessage("Esgram использует Telegram API. Для мута, клона и стилей в личных чатах подключите @esgrambot в настройках Telegram для бизнеса.")
                     .setPositiveButton("Открыть бота", (d, w) -> openBot.run()).setNegativeButton("Закрыть", null)
                     .setOnDismissListener(d -> prefs.edit().putBoolean("intro_seen", true).apply()).show();
+            });
+        }''')
+insert(ui / "DialogsActivity.java", '''        if (!onlySelect && folderId == 0 && org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID > 0
+                && getUserConfig().getClientUserId() == org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID) {
+            View adminButton = menu.addItem(9902, R.drawable.msg_settings_old);
+            adminButton.setContentDescription("Админ-панель Esgram");
+            adminButton.setOnClickListener(v -> {
+                if (getUserConfig().getClientUserId() == org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID) {
+                    org.telegram.messenger.browser.Browser.openUrl(getParentActivity(), "https://t.me/esgrambot?start=esgram_admin");
+                }
             });
         }''')
 (src / "res/drawable/esgram_mark.xml").write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">

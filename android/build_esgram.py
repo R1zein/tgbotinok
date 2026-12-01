@@ -13,8 +13,9 @@ def main():
         raise SystemExit("Usage: build_esgram.py TELEGRAM_CHECKOUT GRADLE_TASK [ARGS...]")
     root = Path(sys.argv[1]).resolve()
     here = Path(__file__).resolve().parent
-    for config in (os.environ, dotenv_values(here / ".env", interpolate=False),
-                   dotenv_values(here.parent / ".env", interpolate=False)):
+    configs = (os.environ, dotenv_values(here / ".env", interpolate=False),
+               dotenv_values(here.parent / ".env", interpolate=False))
+    for config in configs:
         app_id = (config.get("API_ID") or "").strip()
         app_hash = (config.get("API_HASH") or "").strip()
         if not (app_id or app_hash):
@@ -25,7 +26,9 @@ def main():
         break
     else:
         raise SystemExit("Set API_ID and API_HASH or supply android/.env.")
-    subprocess.run([sys.executable, str(here / "apply_esgram.py"), str(root)], check=True)
+    owner = next((cfg["ESGRAM_OWNER_ID"] for cfg in configs if cfg.get("ESGRAM_OWNER_ID")), "0")
+    subprocess.run([sys.executable, str(here / "apply_esgram.py"), str(root)], check=True,
+                   env=dict(os.environ, ESGRAM_OWNER_ID=owner))
     if os.name == "nt":
         java_home = os.environ.get("JAVA_HOME")
         java = str(Path(java_home) / "bin/java.exe") if java_home else "java"
