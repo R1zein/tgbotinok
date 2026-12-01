@@ -77,13 +77,35 @@ insert(ui / "DialogsActivity.java", '''        if (!onlySelect && folderId == 0)
                     .setOnDismissListener(d -> prefs.edit().putBoolean("intro_seen", true).apply()).show();
             });
         }''')
-insert(ui / "DialogsActivity.java", '''        if (!onlySelect && folderId == 0 && org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID > 0
+dialogs_file = ui / "DialogsActivity.java"
+# Refresh the previously installed owner button when rebuilding an existing checkout.
+dialogs_text = dialogs_file.read_text(encoding="utf8")
+old_owner = '        if (!onlySelect && folderId == 0 && org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID > 0'
+if old_owner in dialogs_text:
+    start = dialogs_text.index(old_owner)
+    end = dialogs_text.index("\n        }", start) + len("\n        }")
+    dialogs_file.write_text(dialogs_text[:start] + dialogs_text[end + 1:], encoding="utf8")
+insert(dialogs_file, '''        if (!onlySelect && folderId == 0 && org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID > 0
                 && getUserConfig().getClientUserId() == org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID) {
             View adminButton = menu.addItem(9902, R.drawable.msg_settings_old);
             adminButton.setContentDescription("Админ-панель Esgram");
             adminButton.setOnClickListener(v -> {
                 if (getUserConfig().getClientUserId() == org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID) {
-                    org.telegram.messenger.browser.Browser.openUrl(getParentActivity(), "https://t.me/esgrambot?start=esgram_admin");
+                    adminButton.setEnabled(false);
+                    getMessagesController().getUserNameResolver().resolve("esgrambot", peer -> {
+                        adminButton.setEnabled(true);
+                        if (!adminButton.isShown() || getUserConfig().getClientUserId() != org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID) return;
+                        TLRPC.User bot = peer == null || peer <= 0 ? null : getMessagesController().getUser(peer);
+                        if (bot == null || !bot.bot) {
+                            android.widget.Toast.makeText(v.getContext(), "Не удалось открыть @esgrambot", android.widget.Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        Bundle args = new Bundle();
+                        args.putLong("user_id", bot.id);
+                        if (presentFragment(new ChatActivity(args))) {
+                            getSendMessagesHelper().sendMessage(org.telegram.messenger.SendMessagesHelper.SendMessageParams.of("/admin", bot.id));
+                        }
+                    });
                 }
             });
         }''')
