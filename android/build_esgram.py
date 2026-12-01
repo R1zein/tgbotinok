@@ -26,8 +26,14 @@ def main():
     else:
         raise SystemExit("Set API_ID and API_HASH or supply android/.env.")
     subprocess.run([sys.executable, str(here / "apply_esgram.py"), str(root)], check=True)
-    wrapper = root / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    subprocess.run([str(wrapper), *sys.argv[2:]], cwd=root, check=True,
+    if os.name == "nt":
+        java_home = os.environ.get("JAVA_HOME")
+        java = str(Path(java_home) / "bin/java.exe") if java_home else "java"
+        wrapper = [java, "-classpath", str(root / "gradle/wrapper/gradle-wrapper.jar"),
+                   "org.gradle.wrapper.GradleWrapperMain"]
+    else:
+        wrapper = [str(root / "gradlew")]
+    subprocess.run([*wrapper, *sys.argv[2:]], cwd=root, check=True,
                    env=dict(os.environ, API_ID=app_id, API_HASH=app_hash))
 
 
