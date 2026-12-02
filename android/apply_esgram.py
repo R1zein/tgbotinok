@@ -35,6 +35,23 @@ if settings not in gradle_text:
     module_build.write_text(gradle_text.rstrip() + "\n\n" + settings, encoding="utf8")
 build_vars.write_text(definitions, encoding="utf8")
 
+# The upstream Firebase registration belongs to Telegram. Enable the plugin
+# when the standalone APK has a Firebase client registered for its own package.
+standalone = root / "TMessagesProj_AppStandalone/build.gradle"
+plugin = "apply plugin: 'com.google.gms.google-services'"
+guard = """def firebaseConfig = file('google-services.json')
+if (firebaseConfig.exists() && new groovy.json.JsonSlurper().parse(firebaseConfig).client.any {
+    it.client_info.android_client_info?.package_name == APP_PACKAGE + '.web'
+}) {
+    apply plugin: 'com.google.gms.google-services'
+}"""
+standalone_text = standalone.read_text(encoding="utf8")
+if guard not in standalone_text:
+    standalone_text = standalone_text.replace(plugin, guard)
+# Use the developer's local Android debug key for test installs.
+standalone_text = re.sub(r"(signingConfigs\s*\{)\s*debug\s*\{[^{}]*\}", r"\1", standalone_text, count=1)
+standalone.write_text(standalone_text, encoding="utf8")
+
 def insert(file, code):
     text = file.read_text(encoding="utf8")
     marker = "ActionBarMenu menu = actionBar.createMenu();"
