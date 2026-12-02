@@ -108,21 +108,7 @@ insert(dialogs_file, '''        if (!onlySelect && folderId == 0 && org.telegram
             adminButton.setContentDescription("Админ-панель Esgram");
             adminButton.setOnClickListener(v -> {
                 if (getUserConfig().getClientUserId() == org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID) {
-                    adminButton.setEnabled(false);
-                    getMessagesController().getUserNameResolver().resolve("esgrambot", peer -> {
-                        adminButton.setEnabled(true);
-                        if (!adminButton.isShown() || getUserConfig().getClientUserId() != org.telegram.messenger.BuildVars.ESGRAM_OWNER_ID) return;
-                        TLRPC.User bot = peer == null || peer <= 0 ? null : getMessagesController().getUser(peer);
-                        if (bot == null || !bot.bot) {
-                            android.widget.Toast.makeText(v.getContext(), "Не удалось открыть @esgrambot", android.widget.Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                        Bundle args = new Bundle();
-                        args.putLong("user_id", bot.id);
-                        if (presentFragment(new ChatActivity(args))) {
-                            getSendMessagesHelper().sendMessage(org.telegram.messenger.SendMessagesHelper.SendMessageParams.of("/admin", bot.id));
-                        }
-                    });
+                    esgram.local.OwnerPanel.open(this);
                 }
             });
         }''')
@@ -133,6 +119,7 @@ insert(dialogs_file, '''        if (!onlySelect && folderId == 0 && org.telegram
 activity = src / "java/esgram/local/ArchiveActivity.java"
 activity.parent.mkdir(parents=True, exist_ok=True)
 activity.write_bytes(Path(__file__).with_name("ArchiveActivity.java").read_bytes())
+activity.with_name("OwnerPanel.java").write_bytes(Path(__file__).with_name("OwnerPanel.java").read_bytes())
 manifest = src / "AndroidManifest.xml"
 content = manifest.read_text(encoding="utf8")
 if "esgram.local.ArchiveActivity" not in content:
