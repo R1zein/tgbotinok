@@ -87,6 +87,19 @@ async def cmd_admin(message: Message, config: Config, state: FSMContext):
     await message.answer("🛠 <b>Админ-панель</b>", reply_markup=admin_kb())
 
 
+@router.message(Command("publish_apk"), F.chat.type == "private")
+async def publish_apk(message: Message, config: Config, db: Database):
+    if not is_admin(message.from_user.id, config):
+        return
+    doc = message.document or (message.reply_to_message and message.reply_to_message.document)
+    if not doc or not (doc.file_name or "").lower().endswith(".apk"):
+        await message.answer("Прикрепите APK к /publish_apk или ответьте этой командой на файл.")
+        return
+    await db.execute("INSERT INTO global_settings(key, value) VALUES('esgram_apk', ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (doc.file_id,))
+    await message.answer("APK сохранён. Теперь его можно скачать из главного меню.")
+
+
 @router.callback_query(F.data.startswith("adm:"))
 async def cb_admin(call: CallbackQuery, bot: Bot, db: Database, config: Config,
                    userbot: Userbot, state: FSMContext):

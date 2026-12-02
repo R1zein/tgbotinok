@@ -86,6 +86,7 @@ def main_kb(bot_username: str, is_admin: bool) -> InlineKeyboardMarkup:
          InlineKeyboardButton(text="🎁 Подарки", callback_data="menu:gifts")],
         [InlineKeyboardButton(text="🔎 Юзернеймы", callback_data="menu:un"),
          InlineKeyboardButton(text="📖 Помощь", callback_data="menu:help")],
+        [InlineKeyboardButton(text="📥 Скачать Esgram для Android", callback_data="menu:apk")],
     ]
     if is_admin:
         rows.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="adm:main")])
@@ -130,6 +131,16 @@ async def cb_main(call: CallbackQuery, bot: Bot, config: Config):
 async def cb_help(call: CallbackQuery):
     await call.message.edit_text(HELP_TEXT, reply_markup=back_kb())
     await call.answer()
+
+
+@router.callback_query(F.data == "menu:apk", F.message.chat.type == "private")
+async def download_apk(call: CallbackQuery, db: Database):
+    file_id = await db.scalar("SELECT value FROM global_settings WHERE key='esgram_apk'")
+    if not file_id:
+        await call.answer("APK пока не загружен.", show_alert=True)
+        return
+    await call.answer()
+    await call.message.answer_document(file_id, caption="Esgram для Android · ARM64")
 
 
 # ---------- бизнес-меню ----------
