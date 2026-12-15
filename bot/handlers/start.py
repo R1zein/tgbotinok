@@ -85,6 +85,7 @@ def main_kb(bot_username: str, is_admin: bool) -> InlineKeyboardMarkup:
          InlineKeyboardButton(text="🎁 Подарки", callback_data="menu:gifts")],
         [InlineKeyboardButton(text="🔎 Юзернеймы", callback_data="menu:un"),
          InlineKeyboardButton(text="📖 Помощь", callback_data="menu:help")],
+        [InlineKeyboardButton(text="ИИ-агент ESG", callback_data="ag:menu")],
         [InlineKeyboardButton(text="📥 Скачать Esgram для Android", callback_data="menu:apk")],
     ]
     if is_admin:

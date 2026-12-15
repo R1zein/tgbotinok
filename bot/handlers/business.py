@@ -249,7 +249,7 @@ async def on_connection(conn: BusinessConnection, bot: Bot, db: Database):
 
 @router.business_message()
 async def on_business_message(message: Message, bot: Bot, db: Database, config: Config,
-                              stt: Transcriber | None = None):
+                              stt: Transcriber | None = None, agent=None):
     if not db.feature_enabled("business"):
         return
     bc_id = message.business_connection_id
@@ -272,10 +272,14 @@ async def on_business_message(message: Message, bot: Bot, db: Database, config: 
             await delete_business(bot, bc_id, message.chat.id, [message.message_id])
             return
         await cache(db, message, bc_id)
+        if agent and not rk and not mode["clone"] and sender and not sender.is_bot and not message.sender_business_bot:
+            await agent.incoming(conn, message)
         if mode["clone"] and not is_automatic(message.text or message.caption):
             await echo(bot, bc_id, message)
         return
 
+    if agent and not message.sender_business_bot:
+        await agent.activity(owner_id, message)
     if settings["biz_deletes"]:
         await cache(db, message, bc_id)
     text = (message.text or "").strip()

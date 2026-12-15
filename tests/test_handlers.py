@@ -477,7 +477,9 @@ async def test_business(env):
         "message_ids": [m1["message_id"], photo["message_id"]],
     }))
     assert "SendPhoto" in s.names()
-    assert any("Удалено сообщений: 2" in t and "не секрет" in t for t in s.texts())
+    docs = [call for call in s.calls if type(call).__name__ == "SendDocument"]
+    assert {doc.chat_id for doc in docs} == {OWNER, OTHER}
+    assert all(doc.document.filename == "chat.txt" and "не секрет" in doc.document.data.decode() for doc in docs)
 
     # исчезающее фото: в кэше его нет, владелец отвечает на него
     vanish = bmsg(OTHER, None, photo=[{"file_id": "VAN", "file_unique_id": "v", "width": 1, "height": 1}])
@@ -1857,3 +1859,26 @@ async def test_persistent_relevant_history(tmp_path):
         assert len(history) == 71
     finally:
         await reopened.close()
+
+async def test_esg_agent_access_and_personal_chat(env, monkeypatch):
+    from bot.services.agent import Agent
+    dp, bot, session, db, feed = env
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    agent = Agent(bot, db, dp["userbot"], dp["config"])
+    dp["agent"] = agent
+    await feed(upd(message=msg(USER, USER, "/agent")))
+    assert "Доступ выдаёт" in session.calls[-1].text
+    await feed(cb(ADMIN, "adm:agents", msg(ADMIN, BOT_ID, "admin")))
+    await feed(upd(message=msg(ADMIN, ADMIN, f"+{USER}")))
+    assert await agent.profile(USER)
+    await feed(upd(message=msg(USER, USER, "/agent Имя Егор")))
+    await feed(upd(message=msg(USER, USER, f"Контакт {OTHER} | Паша | друг")))
+    await feed(cb(USER, "ag:on", msg(USER, BOT_ID, "agent")))
+    assert (await agent.profile(USER))["enabled"]
+    assert (await agent.contact(USER, OTHER))["name"] == "Паша"
+    await feed(upd(message=msg(USER, USER, "Завтра в 12 напиши Паша что я дома")))
+    assert await db.scalar("SELECT body FROM agent_jobs") == "я дома"
+    await feed(cb(ADMIN, "adm:agents", msg(ADMIN, BOT_ID, "admin")))
+    await feed(upd(message=msg(ADMIN, ADMIN, f"-{USER}")))
+    assert not await agent.profile(USER)
+    assert not await db.scalar("SELECT count(*) FROM agent_jobs")

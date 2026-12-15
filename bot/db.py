@@ -88,6 +88,35 @@ CREATE TABLE IF NOT EXISTS marriages(
     chat_id INTEGER, user1 INTEGER, user2 INTEGER, since INTEGER,
     PRIMARY KEY(chat_id, user1, user2)
 );
+CREATE TABLE IF NOT EXISTS agents(
+    owner INTEGER PRIMARY KEY, enabled INTEGER DEFAULT 0, name TEXT DEFAULT '',
+    offset INTEGER DEFAULT 180, reminder TEXT DEFAULT '08:00', reminded TEXT DEFAULT '',
+    plan_date TEXT DEFAULT '', plan TEXT DEFAULT '', active_at INTEGER DEFAULT 0,
+    busy_until INTEGER DEFAULT 0, activity TEXT DEFAULT '', all_chats INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS agent_contacts(
+    owner INTEGER, peer INTEGER, name TEXT, relation TEXT, priority INTEGER DEFAULT 0,
+    share TEXT DEFAULT 'нет', scenario TEXT DEFAULT '', restricted INTEGER DEFAULT 0, last_reply INTEGER DEFAULT 0,
+    PRIMARY KEY(owner,peer)
+);
+CREATE TABLE IF NOT EXISTS agent_jobs(
+    id INTEGER PRIMARY KEY, owner INTEGER, peer INTEGER, due INTEGER, body TEXT,
+    status TEXT DEFAULT 'pending'
+);
+CREATE INDEX IF NOT EXISTS agent_due ON agent_jobs(status,due);
+CREATE TABLE IF NOT EXISTS agent_events(
+    owner INTEGER, peer INTEGER, mid INTEGER, created INTEGER, request TEXT DEFAULT '',
+    answer TEXT DEFAULT '', PRIMARY KEY(owner,peer,mid)
+);
+CREATE TRIGGER IF NOT EXISTS revoke_agent AFTER DELETE ON agents BEGIN
+    DELETE FROM agent_contacts WHERE owner=OLD.owner;
+    DELETE FROM agent_jobs WHERE owner=OLD.owner;
+    DELETE FROM agent_events WHERE owner=OLD.owner;
+END;
+CREATE TRIGGER IF NOT EXISTS remove_agent_peer AFTER DELETE ON agent_contacts BEGIN
+    DELETE FROM agent_jobs WHERE owner=OLD.owner AND peer=OLD.peer;
+    DELETE FROM agent_events WHERE owner=OLD.owner AND peer=OLD.peer;
+END;
 CREATE TABLE IF NOT EXISTS business_connections(
     id TEXT PRIMARY KEY, user_id INTEGER, user_chat_id INTEGER,
     enabled INTEGER, can_reply INTEGER, can_delete INTEGER, updated_at INTEGER

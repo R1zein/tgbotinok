@@ -1,0 +1,124 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from bot.config import load_config
+from bot.db import Database
+from bot.handlers.agent import handle
+from bot.services.agent import Agent, local_time, shared_facts, current_slot
+
+
+@pytest.fixture
+async def agent(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOT_TOKEN", "1:fake")
+    monkeypatch.setenv("ADMIN_IDS", "101")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    db = Database(str(tmp_path / "test.db"))
+    await db.connect()
+    try:
+        service = Agent(AsyncMock(), db, SimpleNamespace(ready=False), load_config())
+        await db.execute("INSERT INTO agents(owner) VALUES(101)")
+        await db.save_business_connection("bc", 101, 101, True, True, False)
+        for setting in ["Имя Егор", "Контакт 202 | Паша | друг", "on"]:
+            await handle(service, 101, setting)
+        yield service
+    finally:
+        await db.close()
+
+
+async def test_openai_key_isolation(agent, monkeypatch):
+    from dataclasses import replace
+
+    config = replace(agent.ai.config, ai_base_url="https://example.org/v1", ai_api_key="other")
+    client = Agent(None, None, None, config).ai.config
+    assert client.ai_base_url == "https://api.openai.com/v1"
+    assert client.ai_api_key == "fixture"
+    monkeypatch.delenv("OPENAI_API_KEY")
+    group = Agent(None, None, None, config).ai.config
+    assert (group.ai_api_key, group.ai_base_url, group.ai_model) == ("other", "https://example.org/v1", config.ai_model)
+    assert not Agent(None, None, None, replace(config, ai_api_key=None)).ai.config.ai_configured
+
+
+async def test_offline_gate_and_dedup(agent):
+    conn = await agent.db.get_business_connection("bc")
+    msg = SimpleNamespace(chat=SimpleNamespace(id=202), from_user=SimpleNamespace(id=202), text="го в кс",
+                          message_id=1, date=datetime.now(timezone.utc), has_protected_content=False)
+    agent.ask = AsyncMock(return_value='{"friendly":true,"request":true,"unknown":false,"reply":"Заходи в ДС"}')
+    await agent.incoming(conn, msg)
+    agent.ask.assert_not_called()
+    agent.presence = AsyncMock(return_value="офлайн")
+    msg.message_id = 2
+    await agent.incoming(conn, msg)
+    await agent.incoming(conn, msg)
+    assert agent.bot.send_message.await_count == 2
+    assert agent.bot.send_message.await_args.args[0] == 202
+    assert "Привет, Паша" in agent.bot.send_message.await_args.args[1]
+    assert agent.bot.send_message.await_args.kwargs["business_connection_id"] == "bc"
+
+
+async def test_privacy_and_removal(agent):
+    assert (await handle(agent, 999, "on"))[1] is None
+    await handle(agent, 101, "План 8-11 тренировка, в 12 дома")
+    p = await agent.profile(101)
+    now = local_time(p).replace(hour=9)
+    assert current_slot(p["plan"], now)
+    assert not shared_facts(p, await agent.contact(101, 202), now)
+    await handle(agent, 101, "Доступ Паша | занятость")
+    assert shared_facts(p, await agent.contact(101, 202), now) == {"занятость":"занят"}
+    await handle(agent, 101, "Доступ Паша | подробно")
+    assert "тренировка" in str(shared_facts(p, await agent.contact(101, 202), now))
+    await handle(agent, 101, "Паша не говори про тренировки")
+    assert not shared_facts(p, await agent.contact(101, 202), now)
+    with pytest.raises(ValueError):
+        await handle(agent, 101, "Завтра в 12 напиши Паша что я дома")
+    await handle(agent, 101, "Доступ Паша | нет")
+    await handle(agent, 101, "Завтра в 12 напиши Паша что я дома")
+    await agent.db.execute("DELETE FROM agents WHERE owner=101")
+    assert not await agent.contact(101, 202)
+    assert not await agent.db.scalar("SELECT COUNT(*) FROM agent_jobs")
+
+
+async def test_schedule_and_reminder(agent):
+    await handle(agent, 101, "Пояс +05:30")
+    await handle(agent, 101, "Напоминание 00:00")
+    await handle(agent, 101, "Завтра в 12 напиши Паша что я дома")
+    row = await agent.db.fetchone("SELECT * FROM agent_jobs")
+    assert row["body"] == "я дома"
+    assert datetime.fromtimestamp(row["due"], local_time(await agent.profile(101)).tzinfo).hour == 12
+    await agent.db.execute("UPDATE agent_jobs SET due=strftime('%s','now')")
+    await agent.tick()
+    await agent.tick()
+    assert agent.bot.send_message.await_count == 2
+    assert await agent.db.scalar("SELECT status FROM agent_jobs") == "sent"
+
+
+async def test_cross_chat_facts_and_priority(agent):
+    await handle(agent, 101, "Контакт 303 | Мама | мама")
+    await handle(agent, 101, "Приоритет Мама | да")
+    await handle(agent, 101, "Доступ Мама | подробно")
+    statement = SimpleNamespace(chat=SimpleNamespace(id=202), text="Я уже играю в КС", message_id=18,
+                                date=datetime.now(timezone.utc), has_protected_content=False)
+    await agent.activity(101, statement)
+    p = await agent.profile(101)
+    assert shared_facts(p, await agent.contact(101, 303), local_time(p))["подтверждено владельцем"] == "играю в кс"
+    await handle(agent, 101, "Маме не говори что я играю")
+    await agent.db.execute("UPDATE agents SET active_at=0")
+    agent.presence = AsyncMock(return_value="офлайн")
+    agent.ask = AsyncMock(return_value='{"request":true,"unknown":false,"reply":"готово"}')
+    request = SimpleNamespace(chat=SimpleNamespace(id=303), from_user=SimpleNamespace(id=303), text="выйди на улицу",
+                              message_id=19, date=datetime.now(timezone.utc), has_protected_content=False)
+    await agent.incoming(await agent.db.get_business_connection("bc"), request)
+    assert "играю" not in str(agent.ask.await_args)
+    assert "Запрос !" in agent.bot.send_message.await_args_list[0].args[1]
+    assert "уже передал" in agent.bot.send_message.await_args.args[1]
+
+
+async def test_online_before_send(agent):
+    agent.presence = AsyncMock(side_effect=["офлайн", "онлайн"])
+    agent.ask = AsyncMock(return_value='{"request":false,"unknown":false,"reply":"привет"}')
+    request = SimpleNamespace(chat=SimpleNamespace(id=202), from_user=SimpleNamespace(id=202), text="привет",
+                              message_id=20, date=datetime.now(timezone.utc), has_protected_content=False)
+    await agent.incoming(await agent.db.get_business_connection("bc"), request)
+    agent.bot.send_message.assert_not_called()

@@ -2,6 +2,7 @@ from aiogram import Router
 
 from . import (
     admin,
+    agent,
     ai,
     boardgames,
     business,
@@ -28,6 +29,7 @@ def get_routers() -> list[Router]:
     # Порядок важен: FSM и команды раньше, «ловящие всё» RP-действия — в конце
     return [
         admin.router,
+        agent.router,
         start.router,
         usernames.router,
         gifts.router,

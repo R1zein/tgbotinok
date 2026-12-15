@@ -24,6 +24,7 @@ class AdminStates(StatesGroup):
     broadcast = State()
     say = State()
     ban = State()
+    agents = State()
 
 
 def is_admin(user_id: int, config: Config) -> bool:
@@ -37,6 +38,7 @@ def admin_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:bc"),
          InlineKeyboardButton(text="🤖 Юзербот", callback_data="adm:ub")],
         [InlineKeyboardButton(text="✍️ Написать в группу от бота", callback_data="adm:say")],
+        [button("Доступ к агенту", "agents")],
         [InlineKeyboardButton(text="🚫 Чёрный список", callback_data="adm:black")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu:main")],
     ])
@@ -186,6 +188,13 @@ async def cb_admin(call: CallbackQuery, bot: Bot, db: Database, config: Config,
             "текст, фото, видео, стикеры, голосовые.\nКогда закончите — нажмите «Готово».",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="✅ Готово", callback_data="adm:main")]]))
+    elif action == "agents":
+        await state.set_state(AdminStates.agents)
+        owners = await db.fetchall("SELECT owner FROM agents ORDER BY owner LIMIT 100")
+        await call.message.edit_text("Доступ к агенту ESG\n" +
+            (", ".join(str(row["owner"]) for row in owners) or "Пока никто") +
+            "\nОтправьте +ID для выдачи доступа или -ID для отзыва. Отзыв удалит настройки и поручения.",
+            reply_markup=BACK)
     elif action == "ban":
         await state.set_state(AdminStates.ban)
         await call.message.edit_text("Отправьте @username или числовой Telegram ID.",
@@ -287,3 +296,20 @@ async def on_ban(message: Message, db: Database, config: Config, state: FSMConte
     await state.clear()
     text, kb = await blacklist_screen(db)
     await message.answer(f"Заблокирован {uid}.\n\n{text}", reply_markup=kb)
+
+@router.message(AdminStates.agents, F.chat.type == "private")
+async def agent_access(message: Message, db: Database, config: Config, state: FSMContext):
+    if not is_admin(message.from_user.id, config):
+        return
+    text = (message.text or "").strip()
+    if not re.fullmatch(r"[+-][1-9][0-9]{0,15}", text):
+        return await message.answer("Нужен +ID или -ID. Например +2111649768", reply_markup=BACK)
+    uid = int(text[1:])
+    if text.startswith("+"):
+        await db.execute("INSERT OR IGNORE INTO agents(owner) VALUES(?)", (uid,))
+        result = "Доступ выдан"
+    else:
+        await db.execute("DELETE FROM agents WHERE owner=?", (uid,))
+        result = "Доступ отозван"
+    await state.clear()
+    await message.answer(f"{result} · {uid}", reply_markup=admin_kb())

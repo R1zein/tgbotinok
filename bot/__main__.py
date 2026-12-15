@@ -16,6 +16,7 @@ from .handlers.ai import AIMemoryMiddleware
 from .handlers.nicks import NickMentionMiddleware
 from .handlers.reactions import AutoReactionMiddleware
 from .services.ai import AIClient
+from .services.agent import Agent
 from .services.stt import Transcriber
 from .middlewares import TrackMiddleware
 from .services.gifts import GiftWatcher
@@ -91,6 +92,8 @@ async def main() -> None:
     dp["username_watcher"] = username_watcher
     ai_client = AIClient(config)
     dp["ai"] = ai_client
+    agent = Agent(bot, db, userbot, config)
+    dp["agent"] = agent
     stt = Transcriber(config)
     dp["stt"] = stt
     track = TrackMiddleware(db, config)
@@ -102,6 +105,7 @@ async def main() -> None:
     dp.include_routers(*get_routers())
 
     tasks = [
+        asyncio.create_task(agent.run()),
         asyncio.create_task(preload_stt(stt, config)),
         asyncio.create_task(gift_watcher.run()),
         asyncio.create_task(resale_watcher.run()),
@@ -119,6 +123,7 @@ async def main() -> None:
                 await t
         await userbot.stop()
         await username_watcher.close()
+        await agent.ai.close()
         await ai_client.close()
         await stt.close()
         await db.close()
