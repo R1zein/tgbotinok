@@ -64,7 +64,7 @@ async def test_privacy_and_removal(agent):
     p = await agent.profile(101)
     now = local_time(p).replace(hour=9)
     assert current_slot(p["plan"], now)
-    assert not shared_facts(p, await agent.contact(101, 202), now)
+    assert shared_facts(p, await agent.contact(101, 202), now)["расписание"] == p["plan"]
     await handle(agent, 101, "Доступ Паша | занятость")
     assert shared_facts(p, await agent.contact(101, 202), now) == {"занятость":"занят"}
     await handle(agent, 101, "Доступ Паша | подробно")
@@ -217,3 +217,64 @@ async def test_away_does_not_override_online_or_return(agent):
     await handle(agent, 101, "off")
     await handle(agent, 101, "on")
     assert not agent.may_reply(await agent.profile(101), "скрыт")
+
+
+async def test_scenario_and_priority_without_model(agent):
+    agent.ask = AsyncMock(side_effect=TimeoutError)
+    await handle(agent, 101, "setup")
+    scenario = "если я занят или сплю, пиши до скольки,\nиначе если свободен, пиши заходи в ДС"
+    for text in ("Сценарий Паша-" + scenario, "Выдай Паше высокий приоритет"):
+        preview, buttons = await handle(agent, 101, text)
+        assert "Сохранить?" in preview
+        await handle(agent, 101, buttons.inline_keyboard[0][0].callback_data[3:])
+    agent.ask.assert_not_called()
+    contact = await agent.contact(101, 202)
+    assert contact["priority"] and contact["scenario"] == scenario
+
+
+async def test_plan_delivery_and_revocation(agent):
+    await handle(agent, 101, "План 00-24 тренировка")
+    await handle(agent, 101, "Приоритет Паша | да")
+    await handle(agent, 101, "away")
+    agent.ask = AsyncMock(side_effect=TimeoutError)
+    conn = await agent.db.get_business_connection("bc")
+    msg = SimpleNamespace(chat=SimpleNamespace(id=202), from_user=SimpleNamespace(id=202),
+                          text="Скинь план на сегодня", message_id=1,
+                          date=datetime.now(timezone.utc), has_protected_content=False)
+    await agent.incoming(conn, msg)
+    assert "тренировка" in agent.bot.send_message.await_args.args[1]
+    await handle(agent, 101, "Доступ Паша | нет")
+    await handle(agent, 101, "Контакт 202 | Паша | друг")
+    await agent.db.execute("UPDATE agent_contacts SET last_reply=0")
+    msg.message_id += 1
+    await agent.incoming(conn, msg)
+    assert "закрыт" in agent.bot.send_message.await_args.args[1]
+    agent.ask.assert_not_called()
+
+
+async def test_priority_preserves_scenario_answer(agent):
+    await handle(agent, 101, "Приоритет Паша | да")
+    await handle(agent, 101, "Сценарий Паша | если занят, скажи до скольки")
+    await handle(agent, 101, "План 00-24 сплю")
+    agent.presence = AsyncMock(return_value="офлайн")
+    agent.ask = AsyncMock(return_value='{"reply":"Занят до 00:00","request":true,"unknown":false}')
+    msg = SimpleNamespace(chat=SimpleNamespace(id=202), from_user=SimpleNamespace(id=202),
+                          text="Пойдём играть?", message_id=3,
+                          date=datetime.now(timezone.utc), has_protected_content=False)
+    await agent.incoming(await agent.db.get_business_connection("bc"), msg)
+    assert agent.ask.await_args.args[1]["доступные факты"]["текущий статус до"] == "00:00"
+    assert "Занят до 00:00" in agent.bot.send_message.await_args.args[1]
+
+
+async def test_offline_fallback_and_plan_scope(agent):
+    await handle(agent, 101, "Занят до 15:30 личная встреча")
+    profile = await agent.profile(101)
+    facts = shared_facts(profile, await agent.contact(101, 202), local_time(profile))
+    assert "личная встреча" not in str(facts)
+    agent.presence = AsyncMock(return_value="офлайн")
+    agent.ask = AsyncMock(side_effect=TimeoutError)
+    msg = SimpleNamespace(chat=SimpleNamespace(id=202), from_user=SimpleNamespace(id=202),
+                          text="Го играть?", message_id=4, date=datetime.now(timezone.utc),
+                          has_protected_content=False)
+    await agent.incoming(await agent.db.get_business_connection("bc"), msg)
+    assert "до 15:30" in agent.bot.send_message.await_args.args[1]

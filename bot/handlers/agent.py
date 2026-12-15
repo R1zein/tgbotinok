@@ -37,7 +37,7 @@ HELP = """Нажми «Настройка агента» и пиши своим�
 Маме не говори про игры — скроет игровые занятия и отключит сценарий для мамы
 Убрать Паша
 
-Вместо @ника можно указать ID. Доступ — нет, занятость или подробно. Подробно открывает весь сегодняшний план и подтверждённое занятие. Приоритетные обращения всегда пересылаются тебе."""
+Новые контакты видят план дня. Чтобы закрыть его, напиши «Доступ Паша | нет». Вместо @ника можно указать ID. Доступ — нет, занятость, план или подробно. Подробно открывает весь сегодняшний план и подтверждённое занятие. Приоритетные обращения всегда пересылаются тебе."""
 SCHEDULE = re.compile(r"(сегодня|завтра)\s+в\s+(\d{1,2})(?::(\d\d))?\s+напиши\s+(?:контакту\s+)?(@?\S+?)[,:]?\s+(?:что\s+)?(.+)", re.I | re.S)
 ACTION = re.compile(r"^(?:имя|пояс|напоминание|план|занят до|контакт|сценарий|приоритет|доступ|убрать|отмена)\s+|^свободен$|^(?:сегодня|завтра) в .+ напиши |^\S+ не говори ", re.I)
 
@@ -86,7 +86,7 @@ async def resolve(agent, owner, raw):
     else:
         contacts = await db.fetchall("SELECT * FROM agent_contacts WHERE owner=?", (owner,))
         matches = [c["peer"] for c in contacts if raw.casefold() == c["name"].casefold() or
-                   (c["name"].casefold().endswith("а") and raw.casefold() == c["name"][:-1].casefold() + "е")]
+                   (c["name"].casefold().endswith("а") and raw.casefold() in {c["name"][:-1].casefold() + suffix for suffix in ("е", "у", "и")})]
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -244,7 +244,7 @@ async def handle(agent: Agent, uid, text, direct=False):
         peer = await resolve(agent, uid, parts[0])
         if peer == uid:
             raise ValueError("Выбери собеседника.")
-        await db.execute("INSERT INTO agent_contacts(owner,peer,name,relation) VALUES(?,?,?,?) "
+        await db.execute("INSERT INTO agent_contacts(owner,peer,name,relation,share) VALUES(?,?,?,?,'план') "
                          "ON CONFLICT(owner,peer) DO UPDATE SET name=excluded.name,relation=excluded.relation",
                          (uid, peer, parts[1], parts[2]))
         return f"Контакт сохранён · {parts[1]} ({peer}) · {parts[2]}\n" + (await handle(agent, uid, "contacts", direct=True))[0], HOME
@@ -273,13 +273,13 @@ async def handle(agent: Agent, uid, text, direct=False):
         kind = kind.casefold()
         if kind == "приоритет" and value.lower() in ("да", "нет"):
             await db.execute("UPDATE agent_contacts SET priority=? WHERE owner=? AND peer=?", (int(value.lower()=="да"), uid, peer))
-        elif kind == "доступ" and value.lower() in ("нет","занятость","подробно"):
+        elif kind == "доступ" and value.lower() in ("нет", "занятость", "план", "подробно"):
             await db.execute("UPDATE agent_contacts SET share=?, restricted=0 WHERE owner=? AND peer=?", (value.lower(), uid, peer))
             await db.execute("DELETE FROM agent_events WHERE owner=? AND peer=?", (uid,peer))
         elif kind == "сценарий":
             await db.execute("UPDATE agent_contacts SET scenario=? WHERE owner=? AND peer=?", (value, uid, peer))
         else:
-            raise ValueError("Приоритет — да или нет. Доступ — нет, занятость или подробно.")
+            raise ValueError("Приоритет — да или нет. Доступ — нет, занятость, план или подробно.")
     else:
         raise ValueError("Не понял настройку. Нажми «Как настроить».")
     if cmd.startswith(("приоритет ", "доступ ", "сценарий ", "убрать ")):
@@ -288,7 +288,11 @@ async def handle(agent: Agent, uid, text, direct=False):
 
 
 async def respond(message, uid, text, agent, *, navigation=False):
-    async with agent.setup_locks[uid % 64]:
+    lock = agent.setup_locks.setdefault(uid, asyncio.Lock())
+    if lock.locked():
+        await message.answer("Ещё обрабатываю предыдущую настройку. Повтори через несколько секунд.")
+        return
+    async with lock:
         if navigation:
             agent.setup.pop(uid, None)
         await answer(message, uid, text, agent)
@@ -299,8 +303,11 @@ async def answer(message, uid, text, agent):
         body, markup = await handle(agent, uid, text)
     except ValueError as exc:
         body, markup = str(exc), keyboard(EXIT) if active(agent, uid) else HOME
-    except (AIError, TimeoutError):
-        body, markup = "ИИ сейчас не ответил. Повтори позже.", keyboard(EXIT) if active(agent, uid) else HOME
+    except AIError as exc:
+        body, markup = str(exc), keyboard(EXIT) if active(agent, uid) else HOME
+    except TimeoutError:
+        body = "Истекло время ожидания. Можно ввести напрямую «Сценарий Паша | текст» или «Приоритет Паша | да»."
+        markup = keyboard(EXIT) if active(agent, uid) else HOME
     session = active(agent, uid)
     if not session and text in ("выход", "готово", "стоп", "finish"):
         markup = ReplyKeyboardRemove()
@@ -344,7 +351,7 @@ async def setup_text(message: Message, agent: Agent = None):
         return await message.answer("Настройка завершена.", reply_markup=ReplyKeyboardRemove())
     if message.users_shared or (session.get("selection") and (
             message.forward_origin or message.contact or re.fullmatch(r"[1-9]\d{0,15}", message.text or ""))):
-        async with agent.setup_locks[uid % 64]:
+        async with agent.setup_locks.setdefault(uid, asyncio.Lock()):
             session = active(agent, uid)
             selection = session and session.get("selection")
             shared = message.users_shared
@@ -373,7 +380,7 @@ async def setup_text(message: Message, agent: Agent = None):
                 return
             label = "@" + username if username else f"Ник {nick} не подтверждён. Проверь выбранный ID."
             body, markup = await preview_draft(agent, uid, session, f"Контакт {peer} | {value}",
-                "\n" + label + "\nКонтакт будет выбран для автоответов при офлайне.",
+                "\n" + label + "\nАвтоответы при офлайне. Новому контакту откроется план дня.",
                 local_time(profile).date().isoformat(), keyboard)
             await message.answer("Пользователь выбран.", reply_markup=ReplyKeyboardRemove())
             return await message.answer("ESG · Агент\n" + body, reply_markup=markup, parse_mode=None)

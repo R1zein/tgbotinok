@@ -1,4 +1,5 @@
 """Private opt-in conversation for configuring ESG."""
+import asyncio
 import json
 import re
 import secrets
@@ -18,6 +19,7 @@ INSTRUCTIONS = """Разбери просьбу владельца агента 
 Контакт @ник | Паша | близкий друг
 Контакт 123456789 | Паша | мой друг, любит КС
 Сценарий Паша | Когда зовёт играть, предложи зайти в ДС
+Условия «если занят, иначе если свободен» — один сценарий. Сохрани обе ветки и время. Приоритет означает уведомление владельца.
 Приоритет Паша | да
 Доступ Паша | занятость
 Паша не говори про игры
@@ -35,11 +37,11 @@ INSTRUCTIONS = """Разбери просьбу владельца агента 
 Для нового контакта нужен @ник, ID или пересланный автор, имя в именительном падеже, отношение по умолчанию знакомый.
 Для существующего контакта используй точное сохранённое имя. При добавлении фактов сохрани прежнее описание.
 Для него, её, вот этого используй последнего собеседника, если известен. Если неясно, уточни.
-Доступ только по явной просьбе: нет, занятость или подробно. Приоритет да или нет.
+Доступ только по явной просьбе: нет, занятость, план или подробно. Приоритет да или нет.
 План задаётся на сегодня. При дополнении верни целиком обновлённый план.
 Если просят невозможное или разные действия сразу, уточни, с чего начать."""
 
-PERSON = re.compile(r"(Контакт|Сценарий|Приоритет|Доступ) ([^|\n]+?)\s*\|\s*(.+)", re.I)
+PERSON = re.compile(r"(Контакт|Сценарий|Приоритет|Доступ) ([^|\n]+?)\s*\|\s*(.+)", re.I | re.S)
 SIMPLE = re.compile(r"(?:Имя .{1,50}|План .{1,2000}|Пояс [+-]?\d{1,2}(?::\d\d)?|Напоминание (?:выкл|\d{1,2}:\d\d)|Занят до \d{1,2}(?::\d\d)? .{1,200}|Свободен)", re.I)
 EXIT = [[("Завершить настройку", "finish")]]
 
@@ -49,6 +51,30 @@ def active(agent, uid):
     if session and session["until"] > time.monotonic():
         return session
     agent.setup.pop(uid, None)
+
+
+def contact_instruction(raw):
+    """Однозначные настройки контакта разбираем до вызова модели."""
+    if PERSON.fullmatch(raw) or SIMPLE.fullmatch(raw):
+        return raw
+    match = re.fullmatch(
+        r"(?:создай\s+|задай\s+|добавь\s+)?сценарий\s+(?:для\s+)?"
+        r"([^|:\n]+?)(?:\s*[:–—\n]\s*|\s*-\s*(?=если\b|когда\b|\s)|\s+(?=если\b|когда\b))(.+)",
+        raw, re.I | re.S)
+    if match:
+        return f"Сценарий {match[1].strip()} | {match[2].strip()}"
+    match = re.fullmatch(
+        r"(?:(дай|выдай|поставь|включи|убери|сними|отключи)\s+)?"
+        r"(?:(?:высокий\s+)?приоритет\s+(?:для\s+)?(\S+)|(\S+)\s+(?:высокий\s+)?приоритет)"
+        r"(?:\s+(да|нет))?[.!]?", raw, re.I)
+    if match and (match[1] or match[4]):
+        who = (match[2] or match[3]).strip(".,!")
+        if who.casefold() not in ("ему", "ей", "этому", "этому человеку"):
+            value = match[4] or ("нет" if match[1].lower() in ("убери", "сними", "отключи") else "да")
+            return f"Приоритет {who} | {value}"
+    match = re.fullmatch(r"(?:запрети|закрой|убери|забери)\s+(?:у\s+)?(\S+)\s+доступ к плану(?: дня)?[.!]?", raw, re.I)
+    if match:
+        return f"Доступ {match[1]} | нет"
 
 
 async def configure(agent, uid, raw, profile, handle, resolve, keyboard, schedule):
@@ -90,31 +116,34 @@ async def configure(agent, uid, raw, profile, handle, resolve, keyboard, schedul
         session["peer"] = int(raw)
         return await preview_draft(agent, uid, session, f"Контакт {raw} | {value}",
             f"\nНик {nick} не подтверждён. Проверь ID перед включением автоответов.", today, keyboard)
-    if not agent.ai.config.ai_configured:
-        raise ValueError("Для настройки своими словами нужен подключённый ИИ.")
     if len(raw) > 2500:
         raise ValueError("Сократи просьбу до 2500 знаков.")
     session.pop("token", None)
     if session.get("selection") and raw.strip().casefold() == session["selection"][1].casefold():
         return "Черновик сохранён. Выбери человека кнопкой ниже или перешли его сообщение.", keyboard(EXIT)
-    request = (session.get("request", "") + "\n" + raw).strip()[-3500:]
+    explicit = contact_instruction(raw)
+    request = raw if explicit else (session.get("request", "") + "\n" + raw).strip()[-3500:]
     session["request"] = request
-    contacts = await agent.db.fetchall("SELECT name,relation FROM agent_contacts WHERE owner=? LIMIT 100", (uid,))
-    data = {"просьба": request, "последний собеседник": str(session.get("peer", "")),
-            "контакты": [dict(c) for c in contacts], "время": local.isoformat(timespec="minutes"),
-            "план": profile["plan"] if profile["plan_date"] == today else ""}
     session.pop("selection", None)
     # A single letter or quoted alias is literal, not a pronoun to inflect.
     literal = re.fullmatch(
         r"(?:короче[ ,]+)?(?:запомни|добавь)\s+(@[a-z0-9_]{1,32})\s+как\s+(?:контакт\s+)?"
         r'(?:[«"]([^»"\n|]{1,50})[»"]|([а-яёa-z]))(?:[, .]+(?:потому что\s+)?(?:это\s+)?'
         r'(?:(?:мой|моя|моё)\s+)?([^|\n]{1,250}))?', request, re.I)
-    if literal:
+    if explicit:
+        parsed = {"command": explicit}
+    elif literal:
         name = literal[2] or literal[3].upper()
         relation = literal[4] or "знакомый"
         parsed = {"command": f"Контакт {literal[1]} | {name} | {relation}"}
     else:
-        result = await agent.ask(INSTRUCTIONS, data, limit=1200)
+        if not agent.ai.config.ai_configured:
+            raise ValueError("Для настройки своими словами нужен подключённый ИИ.")
+        contacts = await agent.db.fetchall("SELECT name,relation FROM agent_contacts WHERE owner=? LIMIT 100", (uid,))
+        data = {"просьба": request, "последний собеседник": str(session.get("peer", "")),
+                "контакты": [dict(c) for c in contacts], "время": local.isoformat(timespec="minutes"),
+                "план": profile["plan"] if profile["plan_date"] == today else ""}
+        result = await asyncio.wait_for(agent.ask(INSTRUCTIONS, data, limit=2048), 12)
         try:
             parsed = json.loads(result.strip().strip(chr(96)).removeprefix("json"))
         except ValueError:
@@ -157,7 +186,11 @@ async def configure(agent, uid, raw, profile, handle, resolve, keyboard, schedul
         if kind.lower() == "контакт":
             if value.count("|") != 1:
                 raise ValueError("Как мне называть этого человека и кто он тебе?")
-            warning = "\nКонтакт будет выбран для автоответов при офлайне."
+            warning = "\nАвтоответы при офлайне. Новому контакту откроется план дня."
+        elif not await agent.contact(uid, peer):
+            raise ValueError("Сначала добавь этого человека в контакты агента.")
+        elif kind.lower() == "сценарий" and len(value) > 900:
+            raise ValueError("Сократи сценарий до 900 знаков.")
         elif kind.lower() == "доступ":
             warning = "\nЭто снимет прежние ограничения. Подробный доступ открывает весь план дня."
         command = f"{kind} {peer} | {value}"
@@ -178,6 +211,8 @@ async def configure(agent, uid, raw, profile, handle, resolve, keyboard, schedul
 
 
 async def preview_draft(agent, uid, session, command, warning, today, keyboard):
+    if command.startswith("Контакт ") and "откроется" not in warning:
+        warning += "\nНовому контакту откроется план дня."
     token = secrets.token_hex(8)
     session.update(token=token, draft=command, date=today)
     preview = re.sub(r"\s*\|\s*", " · ", command) + warning
