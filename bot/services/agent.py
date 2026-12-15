@@ -73,6 +73,7 @@ class Agent:
         self.ai = AIClient(config)
         self.provider = "OpenAI" if key else "ИИ группового бота"
         self.setup = {}
+        self.outcomes = {}
         self.setup_locks = [asyncio.Lock() for _ in range(64)]
         self.locks = [asyncio.Lock() for _ in range(64)]
 
@@ -104,8 +105,10 @@ class Agent:
         profile = await self.profile(uid)
         if not profile or not profile["enabled"]:
             return
-        await self.db.execute("UPDATE agents SET active_at=MAX(active_at,?) WHERE owner=?",
-                              (int(message.date.timestamp()), uid))
+        sent = int(message.date.timestamp())
+        await self.db.execute(
+            "UPDATE agents SET away_until=CASE WHEN ?>=away_until-3600 THEN 0 ELSE away_until END, "
+            "active_at=MAX(active_at,?) WHERE owner=?", (sent, sent, uid))
         if not message.text or message.text.startswith(".") or message.has_protected_content:
             return
         selected = await self.contact(uid, message.chat.id)
@@ -133,36 +136,60 @@ class Agent:
         except TelegramAPIError:
             return False
 
+    def outcome(self, uid, reason):
+        self.outcomes[uid] = (int(time.time()), reason)
+
+    @staticmethod
+    def may_reply(profile, status):
+        return status == "офлайн" or (
+            status in ("скрыт", "неизвестно") and profile["away_until"] > time.time()
+        )
+
     async def incoming(self, conn, msg):
         uid, peer = conn["user_id"], msg.chat.id
-        if (not conn["can_reply"] or msg.from_user.id != peer or peer == uid or
-                time.time() - msg.date.timestamp() > 180 or msg.has_protected_content):
+        if msg.from_user.id != peer or peer == uid:
             return
         async with self.locks[uid % len(self.locks)]:
             p = await self.profile(uid)
-            if not p or not p["enabled"] or await self.db.is_banned(uid):
+            if not p or await self.db.is_banned(uid):
                 return
+            if not p["enabled"]:
+                return self.outcome(uid, "агент на паузе")
+            if not conn["can_reply"]:
+                return self.outcome(uid, "нет права отвечать в бизнес-чатах")
+            if msg.has_protected_content:
+                return self.outcome(uid, "сообщение защищено")
+            if time.time() - msg.date.timestamp() > 180:
+                return self.outcome(uid, "сообщение старше трёх минут")
             c = await self.contact(uid, peer)
             if not c:
-                return
+                return self.outcome(uid, "отправителя нет в контактах агента")
+            self.outcome(uid, "проверяю статус")
             stamp = int(time.time())
             text = (msg.text or msg.caption or "[вложение]")[:1400]
             inserted = await self.db.fetchone(
                 "INSERT OR IGNORE INTO agent_events(owner,peer,mid,created,request) VALUES(?,?,?,?,?) RETURNING mid",
                 (uid, peer, msg.message_id, stamp, text))
             await self.db.conn.commit()
-            if not inserted or stamp - p["active_at"] < 60 or stamp - msg.date.timestamp() > 180:
-                return
+            if not inserted:
+                return self.outcome(uid, "повторное событие Telegram")
+            if stamp - p["active_at"] < 60 and p["away_until"] <= stamp:
+                return self.outcome(uid, "ты писал в подключённом чате менее минуты назад")
+            if p["away_until"] > stamp and msg.date.timestamp() < p["away_until"] - 3600:
+                return self.outcome(uid, "сообщение пришло до включения режима отсутствия")
+            delay = c["last_reply"] + 5 - time.time()
+            if delay > 0:
+                await asyncio.sleep(min(5, delay))
+                if not await self.still_allowed(uid, peer, p, c, conn["id"]):
+                    return self.outcome(uid, "изменились настройки, права или активность")
             status = await self.presence(uid)
-            if status != "офлайн":
+            if not self.may_reply(p, status):
                 if status in ("скрыт", "неизвестно") and c["priority"]:
                     await self.notify(uid, self.alert(c, text))
-                return
+                return self.outcome(uid, "нет подтверждения офлайна · " + status)
             if not await self.still_allowed(uid, peer, p, c, conn["id"]):
-                return
-            if stamp - c["last_reply"] < 5:
-                await self.notify(uid, self.alert(c, text))
-                return
+                return self.outcome(uid, "изменились настройки, права или активность")
+            self.outcome(uid, "готовлю ответ")
             history = await self.db.fetchall(
                 "SELECT request,answer FROM agent_events WHERE owner=? AND peer=? AND mid<>? "
                 "AND created>? ORDER BY created DESC,mid DESC LIMIT 12", (uid, peer, msg.message_id, stamp-604800))
@@ -188,12 +215,15 @@ class Agent:
             alert = (result.get("request") is not False or result.get("unknown") is not False
                      or not result["reply"].strip() or text == "[вложение]" or bool(c["priority"]))
             if not await self.still_allowed(uid, peer, p, c, conn["id"]):
-                return
+                return self.outcome(uid, "настройки или активность изменились во время ответа")
             delivered = alert and await self.notify(uid, self.alert(c, text))
-            if await self.presence(uid) != "офлайн" or not await self.still_allowed(uid, peer, p, c, conn["id"]):
-                return
+            final_status = await self.presence(uid)
+            if not self.may_reply(p, final_status) or not await self.still_allowed(uid, peer, p, c, conn["id"]):
+                return self.outcome(uid, "перед отправкой изменились статус, активность или права")
             friendly = result.get("friendly") is True or bool(re.search(r"\b(друг|подруга|брат|мама|папа)\b", c["relation"], re.I))
             intro = f"{'Привет' if friendly else 'Здравствуйте'}, {c['name']}! Я ИИ-агент ESG. {p['name']} сейчас не в сети."
+            if final_status != "офлайн":
+                intro = f"{'Привет' if friendly else 'Здравствуйте'}, {c['name']}! Я ИИ-агент ESG. {p['name']} сейчас отошёл."
             body = result["reply"].strip()[:900] if result.get("unknown") is False else ""
             if c["restricted"] == 2 and GAME_WORDS.search(body):
                 body = "У меня пока нет точного ответа."
@@ -207,8 +237,11 @@ class Agent:
             try:
                 await self.bot.send_message(peer, answer, business_connection_id=conn["id"], parse_mode=None)
             except TelegramAPIError:
+                self.outcome(uid, "Telegram отклонил отправку")
                 await self.notify(uid, f"ESG · Не смог ответить контакту {c['name']}. Проверь права ассистента.")
                 return
+            self.outcome(uid, "ответ отправлен")
+            stamp = int(time.time())
             await self.db.execute("UPDATE agent_contacts SET last_reply=? WHERE owner=? AND peer=?", (stamp, uid, peer))
             await self.db.execute("UPDATE agent_events SET answer=? WHERE owner=? AND peer=? AND mid=?",
                                   (answer, uid, peer, msg.message_id))

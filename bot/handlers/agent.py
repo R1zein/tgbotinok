@@ -128,7 +128,7 @@ async def handle(agent: Agent, uid, text, direct=False):
         lines = [title + " · " + (p["name"] or "задай имя"), "Доступ к агенту выдан", f"Местное время {local:%H:%M} · напоминание {p['reminder'] or 'выкл'}",
                  "Статус Telegram — " + status, "Ассистент чатов — " + ("подключён" if connected else "нужны права ответа"),
                  f"{agent.provider} · {agent.ai.config.ai_model} — " + ("ключ задан" if agent.ai.config.ai_configured else "нет ключа на сервере"),
-                 "Отвечаю только выбранным контактам при подтверждённом офлайне. Для ответов передаю провайдеру ИИ последние реплики этого чата и разрешённые сведения. История агента хранится 7 дней.",
+                 "Отвечаю выбранным контактам при подтверждённом офлайне. Если статус скрыт или неизвестен, нажми «Я отошёл на час». Первое твоё сообщение в подключённом чате отменит этот режим. Для ответов передаю провайдеру ИИ последние реплики этого чата и разрешённые сведения. История агента хранится 7 дней.",
                  "Сообщения вроде «Я играю в КС» учитываю как занятость на час. Для плана недели — " + ("все доступные бизнес-чаты" if p["all_chats"] else "только выбранные контакты") + ".",
                  "Нажми «Настройка агента» и напиши «Меня зовут Егор» или «Запомни @pasha как Пашу, он мой друг»."]
         rows = [[("Настройка агента", "setup")], [("Приостановить", "off") if enabled else ("Включить агента", "on")],
@@ -136,7 +136,25 @@ async def handle(agent: Agent, uid, text, direct=False):
                 [("Мой день", "day"), ("Поручения", "jobs")],
                 [("План недели", "week")],
                 [("План только по выбранным", "limited") if p["all_chats"] else ("Разрешить все чаты для плана", "all")]]
+        if enabled:
+            away = p["away_until"] > time.time()
+            rows.insert(1, [("Я вернулся", "back") if away else ("Я отошёл на час", "away")])
+            if away:
+                until = datetime.fromtimestamp(p["away_until"], local.tzinfo)
+                lines.insert(3, f"Режим отсутствия до {until:%H:%M}")
+        outcome = agent.outcomes.get(uid)
+        if outcome:
+            when = datetime.fromtimestamp(outcome[0], local.tzinfo)
+            lines.insert(4, f"Последнее входящее · {when:%d.%m %H:%M} · {outcome[1]}")
+        else:
+            lines.insert(4, "После запуска агента входящих для обработки пока нет.")
         return "\n".join(lines), keyboard(rows)
+    if cmd in ("away", "back"):
+        if not p["enabled"]:
+            raise ValueError("Сначала включи агента.")
+        await db.execute("UPDATE agents SET away_until=? WHERE owner=? AND enabled=1",
+                         (int(time.time()) + 3600 if cmd == "away" else 0, uid))
+        return await handle(agent, uid, "menu", direct=True)
     if cmd == "help":
         return HELP, HOME
     if cmd in ("on", "off"):
@@ -144,7 +162,7 @@ async def handle(agent: Agent, uid, text, direct=False):
             raise ValueError("Сначала напиши «Имя Егор», указав своё имя.")
         if cmd == "on" and not agent.ai.config.ai_configured:
             raise ValueError("На сервере нужен ключ группового ИИ или OPENAI_API_KEY. Не отправляй ключ в чат.")
-        await db.execute("UPDATE agents SET enabled=? WHERE owner=?", (int(cmd == "on"), uid))
+        await db.execute("UPDATE agents SET enabled=?,away_until=0 WHERE owner=?", (int(cmd == "on"), uid))
         if cmd == "off":
             await db.execute("UPDATE agent_jobs SET status='cancelled' WHERE owner=? AND status='pending'", (uid,))
         return await handle(agent, uid, "menu", direct=True)

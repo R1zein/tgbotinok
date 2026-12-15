@@ -220,6 +220,10 @@ class Database:
                     "INSERT INTO users(id,is_banned,created_at) VALUES(5395604971,1,?) "
                     "ON CONFLICT(id) DO UPDATE SET is_banned=1", (now(),))
             await self.conn.commit()
+        async with self.conn.execute("PRAGMA table_info(agents)") as cur:
+            agent_cols = {r["name"] for r in await cur.fetchall()}
+        if "away_until" not in agent_cols:
+            await self.conn.execute("ALTER TABLE agents ADD COLUMN away_until INTEGER NOT NULL DEFAULT 0")
         async with self.conn.execute("PRAGMA table_info(business_messages)") as cur:
             cols = {r["name"] for r in await cur.fetchall()}
         if "auto" not in cols:

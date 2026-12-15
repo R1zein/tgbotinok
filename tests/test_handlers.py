@@ -1941,3 +1941,34 @@ async def test_setup_picker_without_userbot(env, monkeypatch):
     contact = await agent.contact(USER, OTHER)
     assert (contact["name"], contact["relation"]) == ("Я", "тестовый аккаунт")
     agent.ask.assert_not_called()
+
+
+async def test_away_agent_business_flow(env, monkeypatch):
+    from bot.services.agent import Agent
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    dp, bot, s, db, feed = env
+    await _connect_business(feed)
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    agent = Agent(bot, db, SimpleNamespace(ready=False), dp["config"])
+    dp["agent"] = agent
+    await db.execute("INSERT INTO agents(owner,enabled,name) VALUES(?,1,'Егор')", (OWNER,))
+    await db.execute("INSERT INTO agent_contacts(owner,peer,name,relation) VALUES(?,?,'Я','друг')", (OWNER, OTHER))
+    agent.ask = AsyncMock(return_value='{"reply":"Привет","request":false,"unknown":false}')
+    await feed(upd(business_message=_bmsg(OTHER, OTHER, "Дарова")))
+    assert "нет подтверждения" in agent.outcomes[OWNER][1]
+    agent.ask.assert_not_called()
+    await feed(cb(OWNER, "ag:away", msg(OWNER, BOT_ID, "agent")))
+    assert (await agent.profile(OWNER))["away_until"] > time.time()
+    s.clear()
+    for text in ["Дарова", "Играть пойдешь"]:
+        await feed(upd(business_message=_bmsg(OTHER, OTHER, text)))
+    replies = [m for m in s.calls if getattr(m, "business_connection_id", None) == BC and type(m).__name__ == "SendMessage"]
+    assert len(replies) == 2 and replies[0].chat_id == OTHER
+    assert "отошёл" in replies[0].text
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, "Я здесь")))
+    assert not (await agent.profile(OWNER))["away_until"]
+    await feed(upd(business_message=_bmsg(OTHER, OTHER, "Привет")))
+    assert agent.ask.await_count == 2
+    await feed(upd(message=msg(OWNER, OWNER, "/agent")))
+    assert "менее минуты" in s.calls[-1].text

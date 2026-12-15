@@ -117,6 +117,7 @@ async def cb_admin(call: CallbackQuery, bot: Bot, db: Database, config: Config,
         await db.execute("DELETE FROM agents WHERE owner=?", (uid,))
         if agent:
             agent.setup.pop(uid, None)
+            agent.outcomes.pop(uid, None)
         await call.message.edit_text(f"Доступ отозван · {uid}", reply_markup=admin_kb())
         return await call.answer()
     await state.clear()

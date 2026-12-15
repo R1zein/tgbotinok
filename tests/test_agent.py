@@ -203,3 +203,17 @@ async def test_esgram_id_after_failed_lookup(agent):
     assert "404" in preview and "Я · тестовый аккаунт" in preview
     await handle(agent, 101, buttons.inline_keyboard[0][0].callback_data[3:])
     assert (await agent.contact(101, 404))["name"] == "Я"
+
+
+async def test_away_does_not_override_online_or_return(agent):
+    await handle(agent, 101, "away")
+    profile = await agent.profile(101)
+    assert agent.may_reply(profile, "скрыт")
+    assert not agent.may_reply(profile, "онлайн")
+    assert not agent.may_reply(profile, "недавно в сети")
+    await handle(agent, 101, "back")
+    assert not agent.may_reply(await agent.profile(101), "неизвестно")
+    await handle(agent, 101, "away")
+    await handle(agent, 101, "off")
+    await handle(agent, 101, "on")
+    assert not agent.may_reply(await agent.profile(101), "скрыт")

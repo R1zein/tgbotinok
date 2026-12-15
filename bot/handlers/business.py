@@ -269,11 +269,16 @@ async def on_business_message(message: Message, bot: Bot, db: Database, config: 
         if rk and conn["can_reply"]:
             await rival_guard(bot, bc_id, message.chat.id, rk)
         if settings["biz_mute"] and await db.is_business_muted(owner_id, message.chat.id):
+            if agent and await agent.profile(owner_id):
+                agent.outcome(owner_id, "в этом чате включён мут")
             await delete_business(bot, bc_id, message.chat.id, [message.message_id])
             return
         await cache(db, message, bc_id)
-        if agent and not rk and not mode["clone"] and sender and not sender.is_bot and not message.sender_business_bot:
-            await agent.incoming(conn, message)
+        if agent and sender and not sender.is_bot and not message.sender_business_bot:
+            if not rk and not mode["clone"]:
+                await agent.incoming(conn, message)
+            elif await agent.profile(owner_id):
+                agent.outcome(owner_id, "включён клон" if mode["clone"] else "команда другого бота")
         if mode["clone"] and not is_automatic(message.text or message.caption):
             await echo(bot, bc_id, message)
         return
