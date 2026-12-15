@@ -39,6 +39,8 @@ def slot_details(schedule, local):
                 if re.match(r"(?:свобод(?:ен|на|но)|не занят[а]?|свободное время)\b", label):
                     return "свободен", until
                 return "занят", until
+    if re.fullmatch(r"(?:сплю|сон|занят[а]?)[.! ]*", schedule.strip(), re.I):
+        return "занят", None
     return "неизвестна", None
 
 
@@ -53,10 +55,32 @@ def current_slot(schedule, local):
 GAME_WORDS = re.compile(r"игр|гейм|катк|дот[ауые]|дискорд|стим|майнкрафт|\b(?:кс2?|cs2?|дс|steam|discord|valorant|dota2?)\b", re.I)
 
 
+def current_plan(profile, local):
+    if profile["plan_date"] == local.date().isoformat():
+        return profile["plan"]
+    # После полуночи сохраняем только действующий ночной интервал вчерашнего плана.
+    if profile["plan_date"] == (local.date() - timedelta(days=1)).isoformat():
+        plan = profile["plan"]
+        slots = list(INTERVAL.finditer(plan))
+        for index, slot in enumerate(slots):
+            h, m, end, minute = (int(x or 0) for x in slot.groups())
+            if local.hour * 60 + local.minute < end * 60 + minute < h * 60 + m:
+                stop = slots[index + 1].start() if index + 1 < len(slots) else len(plan)
+                return plan[slot.start():stop].strip()
+    return ""
+
+
+def busy_now(profile):
+    local = local_time(profile)
+    if profile["busy_until"] > local.timestamp():
+        return profile["activity"] != "свободен"
+    return current_slot(current_plan(profile, local), local)
+
+
 def shared_facts(profile, contact, local):
     if contact["restricted"] == 1 or contact["share"] == "нет":
         return {}
-    plan = profile["plan"] if profile["plan_date"] == local.date().isoformat() else ""
+    plan = current_plan(profile, local)
     busy = profile["busy_until"] > local.timestamp()
     if contact["restricted"] == 2:
         plan = ", ".join(part for part in re.split(r"[,;\n]", plan) if not GAME_WORDS.search(part))
@@ -137,9 +161,9 @@ class Agent:
         if not profile or not profile["enabled"]:
             return
         sent = int(message.date.timestamp())
-        await self.db.execute(
-            "UPDATE agents SET away_until=CASE WHEN ?>=away_until-3600 THEN 0 ELSE away_until END, "
-            "active_at=MAX(active_at,?) WHERE owner=?", (sent, sent, uid))
+        await self.db.execute("DELETE FROM agent_pending WHERE owner=? AND peer=? AND mid<?",
+                              (uid, message.chat.id, message.message_id))
+        await self.db.execute("UPDATE agents SET active_at=MAX(active_at,?) WHERE owner=?", (sent, uid))
         if not message.text or message.text.startswith(".") or message.has_protected_content:
             return
         selected = await self.contact(uid, message.chat.id)
@@ -170,11 +194,41 @@ class Agent:
     def outcome(self, uid, reason):
         self.outcomes[uid] = (int(time.time()), reason)
 
-    @staticmethod
-    def may_reply(profile, status):
-        return status == "офлайн" or (
-            status in ("скрыт", "неизвестно") and profile["away_until"] > time.time()
-        )
+    async def defer_reply(self, uid, peer, mid, bc_id, sent):
+        await self.db.execute(
+            "INSERT INTO agent_pending(owner,peer,mid,bc_id,due) "
+            "SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM agents WHERE owner=? AND enabled=1) "
+            "AND EXISTS(SELECT 1 FROM agent_events WHERE owner=? AND peer=? AND mid=?) "
+            "ON CONFLICT(owner,peer) DO UPDATE SET mid=excluded.mid,bc_id=excluded.bc_id "
+            "WHERE excluded.mid>agent_pending.mid",
+            (uid, peer, mid, bc_id, int(sent) + 300, uid, uid, peer, mid))
+        self.outcome(uid, "жду 5 минут на твой ответ")
+
+    async def pending_replies(self):
+        rows = await self.db.fetchall("SELECT * FROM agent_pending WHERE due<=? ORDER BY due LIMIT 50",
+                                      (int(time.time()),))
+        await asyncio.gather(*(self.deliver_pending(row) for row in rows))
+
+    async def deliver_pending(self, row):
+        uid, peer, mid = row["owner"], row["peer"], row["mid"]
+        async with self.locks.setdefault((uid, peer), asyncio.Lock()):
+            pending = await self.db.scalar(
+                "SELECT due FROM agent_pending WHERE owner=? AND peer=? AND mid=?", (uid, peer, mid))
+            if not pending:
+                return
+            p = await self.profile(uid)
+            c = await self.contact(uid, peer)
+            text = await self.db.scalar("SELECT request FROM agent_events WHERE owner=? AND peer=? AND mid=?",
+                                        (uid, peer, mid))
+            try:
+                if not p or not p["enabled"] or not c or not text or not busy_now(p) or time.time() - pending > 600:
+                    self.outcome(uid, "отложенный ответ отменён")
+                else:
+                    await self.reply(uid, peer, mid, row["bc_id"], p, c, text, delayed=True)
+            except Exception:
+                log.exception("Ошибка отложенного ответа ESG")
+            await self.db.execute("DELETE FROM agent_pending WHERE owner=? AND peer=? AND mid=?",
+                                  (uid, peer, mid))
 
     async def incoming(self, conn, msg):
         uid, peer = conn["user_id"], msg.chat.id
@@ -204,80 +258,97 @@ class Agent:
             await self.db.conn.commit()
             if not inserted:
                 return self.outcome(uid, "повторное событие Telegram")
-            if stamp - p["active_at"] < 60 and p["away_until"] <= stamp:
-                return self.outcome(uid, "ты писал в подключённом чате менее минуты назад")
-            if p["away_until"] > stamp and msg.date.timestamp() < p["away_until"] - 3600:
-                return self.outcome(uid, "сообщение пришло до включения режима отсутствия")
             delay = c["last_reply"] + 5 - time.time()
             if delay > 0:
                 await asyncio.sleep(min(5, delay))
                 if not await self.still_allowed(uid, peer, p, c, conn["id"]):
                     return self.outcome(uid, "изменились настройки, права или активность")
             status = await self.presence(uid)
-            if not self.may_reply(p, status):
+            busy = busy_now(p)
+            if status != "офлайн" or (stamp - p["active_at"] < 60 and not busy):
+                if busy:
+                    if await self.still_allowed(uid, peer, p, c, conn["id"]):
+                        await self.defer_reply(uid, peer, msg.message_id, conn["id"], msg.date.timestamp())
+                    return
                 if status in ("скрыт", "неизвестно") and c["priority"]:
                     await self.notify(uid, self.alert(c, text))
-                reason = "нет подтверждения офлайна · " + status
-                if status in ("скрыт", "неизвестно"):
-                    reason += " · нажми «Я отошёл на час»"
-                return self.outcome(uid, reason)
-            if not await self.still_allowed(uid, peer, p, c, conn["id"]):
-                return self.outcome(uid, "изменились настройки, права или активность")
-            self.outcome(uid, "готовлю ответ")
-            history = await self.db.fetchall(
-                "SELECT request,answer FROM agent_events WHERE owner=? AND peer=? AND mid<>? "
-                "AND created>? ORDER BY created DESC,mid DESC LIMIT 12", (uid, peer, msg.message_id, stamp-604800))
-            local = local_time(p)
-            facts = shared_facts(p, c, local)
-            payload = {"время": local.isoformat(timespec="minutes"), "владелец": p["name"],
-                       "обращение": c["name"], "отношения": c["relation"], "сценарий": "" if c["restricted"] else c["scenario"],
-                       "доступные факты": facts, "история": [] if c["restricted"] else [dict(row) for row in reversed(history)],
-                       "сообщение": text}
-            plan = plan_reply(text, facts)
-            if plan is not None:
-                result = {"reply": plan, "request": True, "unknown": False}
-            else:
-                result = await self.compose_reply(payload)
-            alert = (result.get("request") is not False or result.get("unknown") is not False
-                     or not result["reply"].strip() or text == "[вложение]" or bool(c["priority"]))
-            if not await self.still_allowed(uid, peer, p, c, conn["id"]):
-                return self.outcome(uid, "настройки или активность изменились во время ответа")
-            delivered = False
-            if alert:
-                try:
-                    delivered = await asyncio.wait_for(self.notify(uid, self.alert(c, text)), 5)
-                except TimeoutError:
-                    log.warning("ESG: истекло время уведомления владельца")
-            final_status = await self.presence(uid)
-            if not self.may_reply(p, final_status) or not await self.still_allowed(uid, peer, p, c, conn["id"]):
-                return self.outcome(uid, "перед отправкой изменились статус, активность или права")
-            friendly = result.get("friendly") is True or bool(re.search(r"\b(друг|подруга|брат|мама|папа)\b", c["relation"], re.I))
-            intro = f"{'Привет' if friendly else 'Здравствуйте'}, {c['name']}! Я ИИ-агент ESG. {p['name']} сейчас не в сети."
-            if final_status != "офлайн":
-                intro = f"{'Привет' if friendly else 'Здравствуйте'}, {c['name']}! Я ИИ-агент ESG. {p['name']} сейчас отошёл."
-            body = result["reply"].strip()[:2000] if result.get("unknown") is False else ""
-            if c["restricted"] == 2 and GAME_WORDS.search(body):
-                body = "У меня пока нет точного ответа."
-            if not body and not c["restricted"] and facts.get("занятость") == "занят" and (
-                    GAME_WORDS.search(text) or re.search(r"\b(?:занят|свободен|освободишься)\b", text, re.I)):
-                until = facts.get("текущий статус до")
-                body = f"{p['name']} сейчас занят" + (f" до {until}." if until else ".")
-            if delivered:
-                body += "\nЯ уже передал сообщение владельцу." if c["priority"] else "\nЯ передал ваш вопрос или просьбу."
-            if not body.strip():
-                body = "У меня пока нет точного ответа."
-            answer = (intro if stamp - c["last_reply"] >= 3600 else "ИИ-агент ESG") + "\n" + body.strip()
+                return self.outcome(uid, "нет подтверждения офлайна · " + status)
+            await self.db.execute("DELETE FROM agent_pending WHERE owner=? AND peer=? AND mid<?",
+                                  (uid, peer, msg.message_id))
+            await self.reply(uid, peer, msg.message_id, conn["id"], p, c, text, sent=msg.date.timestamp())
+
+    async def reply(self, uid, peer, mid, bc_id, p, c, text, *, delayed=False, sent=None):
+        stamp = int(time.time())
+        if not await self.still_allowed(uid, peer, p, c, bc_id):
+            return self.outcome(uid, "изменились настройки, права или активность")
+        self.outcome(uid, "готовлю ответ")
+        history = await self.db.fetchall(
+            "SELECT request,answer FROM agent_events WHERE owner=? AND peer=? AND mid<>? "
+            "AND created>? ORDER BY created DESC,mid DESC LIMIT 12", (uid, peer, mid, stamp-604800))
+        local = local_time(p)
+        facts = shared_facts(p, c, local)
+        payload = {"время": local.isoformat(timespec="minutes"), "владелец": p["name"],
+                   "обращение": c["name"], "отношения": c["relation"], "сценарий": "" if c["restricted"] else c["scenario"],
+                   "доступные факты": facts, "история": [] if c["restricted"] else [dict(row) for row in reversed(history)],
+                   "сообщение": text}
+        plan = plan_reply(text, facts)
+        if plan is not None:
+            result = {"reply": plan, "request": True, "unknown": False}
+        else:
+            result = await self.compose_reply(payload)
+        alert = (result.get("request") is not False or result.get("unknown") is not False
+                 or not result["reply"].strip() or text == "[вложение]" or bool(c["priority"]))
+        if not await self.still_allowed(uid, peer, p, c, bc_id):
+            return self.outcome(uid, "настройки или активность изменились во время ответа")
+        delivered = False
+        if alert:
             try:
-                await self.bot.send_message(peer, answer, business_connection_id=conn["id"], parse_mode=None)
-            except TelegramAPIError:
-                self.outcome(uid, "Telegram отклонил отправку")
-                await self.notify(uid, f"ESG · Не смог ответить контакту {c['name']}. Проверь права ассистента.")
-                return
-            self.outcome(uid, "ответ отправлен")
-            stamp = int(time.time())
-            await self.db.execute("UPDATE agent_contacts SET last_reply=? WHERE owner=? AND peer=?", (stamp, uid, peer))
-            await self.db.execute("UPDATE agent_events SET answer=? WHERE owner=? AND peer=? AND mid=?",
-                                  (answer, uid, peer, msg.message_id))
+                delivered = await asyncio.wait_for(self.notify(uid, self.alert(c, text)), 5)
+            except TimeoutError:
+                log.warning("ESG: истекло время уведомления владельца")
+        final_status = None if delayed else await self.presence(uid)
+        if not await self.still_allowed(uid, peer, p, c, bc_id):
+            return self.outcome(uid, "перед отправкой изменились статус, активность или права")
+        if delayed:
+            if not busy_now(p):
+                return self.outcome(uid, "время занятости закончилось")
+            claimed = await self.db.fetchone(
+                "DELETE FROM agent_pending WHERE owner=? AND peer=? AND mid=? RETURNING mid",
+                (uid, peer, mid))
+            await self.db.conn.commit()
+            if not claimed:
+                return self.outcome(uid, "отложенный ответ отменён")
+        if not delayed and final_status != "офлайн":
+            if busy_now(p):
+                await self.defer_reply(uid, peer, mid, bc_id, sent)
+            return
+        friendly = result.get("friendly") is True or bool(re.search(r"\b(друг|подруга|брат|мама|папа)\b", c["relation"], re.I))
+        intro = f"{'Привет' if friendly else 'Здравствуйте'}, {c['name']}! Я ИИ-агент ESG. {p['name']} сейчас не в сети."
+        if delayed:
+            intro = f"{'Привет' if friendly else 'Здравствуйте'}, {c['name']}! Я ИИ-агент ESG."
+        body = result["reply"].strip()[:2000] if result.get("unknown") is False else ""
+        if c["restricted"] == 2 and GAME_WORDS.search(body):
+            body = "У меня пока нет точного ответа."
+        if not body and not c["restricted"] and facts.get("занятость") == "занят" and (
+                GAME_WORDS.search(text) or re.search(r"\b(?:занят|свободен|освободишься)\b", text, re.I)):
+            until = facts.get("текущий статус до")
+            body = f"{p['name']} сейчас занят" + (f" до {until}." if until else ".")
+        if delivered:
+            body += "\nЯ уже передал сообщение владельцу." if c["priority"] else "\nЯ передал ваш вопрос или просьбу."
+        if not body.strip():
+            body = "У меня пока нет точного ответа."
+        answer = (intro if stamp - c["last_reply"] >= 3600 else "ИИ-агент ESG") + "\n" + body.strip()
+        try:
+            await self.bot.send_message(peer, answer, business_connection_id=bc_id, parse_mode=None)
+        except TelegramAPIError:
+            self.outcome(uid, "Telegram отклонил отправку")
+            await self.notify(uid, f"ESG · Не смог ответить контакту {c['name']}. Проверь права ассистента.")
+            return
+        self.outcome(uid, "ответ отправлен")
+        stamp = int(time.time())
+        await self.db.execute("UPDATE agent_contacts SET last_reply=? WHERE owner=? AND peer=?", (stamp, uid, peer))
+        await self.db.execute("UPDATE agent_events SET answer=? WHERE owner=? AND peer=? AND mid=?",
+                              (answer, uid, peer, mid))
 
     async def compose_reply(self, payload):
         instructions = (
@@ -378,4 +449,9 @@ class Agent:
                 await self.db.execute("DELETE FROM agent_jobs WHERE due<? AND status!='pending'", (int(time.time())-604800,))
             except Exception:
                 log.exception("Ошибка планировщика ESG")
-            await asyncio.sleep(30)
+            for _ in range(15):
+                try:
+                    await self.pending_replies()
+                except Exception:
+                    log.exception("Ошибка отложенного ответа ESG")
+                await asyncio.sleep(2)

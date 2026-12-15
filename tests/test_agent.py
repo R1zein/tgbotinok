@@ -205,18 +205,53 @@ async def test_esgram_id_after_failed_lookup(agent):
     assert (await agent.contact(101, 404))["name"] == "Я"
 
 
-async def test_away_does_not_override_online_or_return(agent):
-    await handle(agent, 101, "away")
-    profile = await agent.profile(101)
-    assert agent.may_reply(profile, "скрыт")
-    assert not agent.may_reply(profile, "онлайн")
-    assert not agent.may_reply(profile, "недавно в сети")
-    await handle(agent, 101, "back")
-    assert not agent.may_reply(await agent.profile(101), "неизвестно")
-    await handle(agent, 101, "away")
-    await handle(agent, 101, "off")
-    await handle(agent, 101, "on")
-    assert not agent.may_reply(await agent.profile(101), "скрыт")
+def incoming_message(mid=10):
+    return SimpleNamespace(chat=SimpleNamespace(id=202), from_user=SimpleNamespace(id=202),
+                           text="Привет", message_id=mid, date=datetime.now(timezone.utc),
+                           has_protected_content=False)
+
+
+@pytest.mark.parametrize("status", ["онлайн", "неизвестно", "скрыт", "недавно в сети"])
+async def test_busy_waits_five_minutes(agent, monkeypatch, status):
+    await handle(agent, 101, "План 00-24 сплю")
+    agent.presence = AsyncMock(return_value=status)
+    agent.ask = AsyncMock(return_value='{"reply":"Спит","request":false,"unknown":false}')
+    conn = await agent.db.get_business_connection("bc")
+    msg = incoming_message()
+    start = int(msg.date.timestamp())
+    await agent.incoming(conn, msg)
+    await agent.incoming(conn, incoming_message(11))
+    await agent.db.close()
+    await agent.db.connect()
+    monkeypatch.setattr("bot.services.agent.time.time", lambda: start + 299)
+    await agent.pending_replies()
+    agent.bot.send_message.assert_not_called()
+    monkeypatch.setattr("bot.services.agent.time.time", lambda: start + 300)
+    await agent.pending_replies()
+    await agent.pending_replies()
+    agent.bot.send_message.assert_awaited_once()
+    assert "Спит" in agent.bot.send_message.await_args.args[1]
+    assert "не в сети" not in agent.bot.send_message.await_args.args[1]
+
+
+@pytest.mark.parametrize("cancel", ["answered", "paused", "free", "removed"])
+async def test_cancel_pending(agent, cancel):
+    await handle(agent, 101, "План 00-24 занят")
+    await agent.incoming(await agent.db.get_business_connection("bc"), incoming_message())
+    assert await agent.db.scalar("SELECT COUNT(*) FROM agent_pending") == 1
+    if cancel == "answered":
+        await agent.activity(101, incoming_message(12))
+    elif cancel == "paused":
+        await handle(agent, 101, "off")
+        await handle(agent, 101, "on")
+    elif cancel == "free":
+        await handle(agent, 101, "Свободен")
+    else:
+        await handle(agent, 101, "Убрать Паша")
+    await agent.db.execute("UPDATE agent_pending SET due=strftime('%s','now')")
+    await agent.pending_replies()
+    agent.bot.send_message.assert_not_called()
+    assert not await agent.db.scalar("SELECT COUNT(*) FROM agent_pending")
 
 
 async def test_scenario_and_priority_without_model(agent):
@@ -235,7 +270,7 @@ async def test_scenario_and_priority_without_model(agent):
 async def test_plan_delivery_and_revocation(agent):
     await handle(agent, 101, "План 00-24 тренировка")
     await handle(agent, 101, "Приоритет Паша | да")
-    await handle(agent, 101, "away")
+    agent.presence = AsyncMock(return_value="офлайн")
     agent.ask = AsyncMock(side_effect=TimeoutError)
     conn = await agent.db.get_business_connection("bc")
     msg = SimpleNamespace(chat=SimpleNamespace(id=202), from_user=SimpleNamespace(id=202),
@@ -278,3 +313,22 @@ async def test_offline_fallback_and_plan_scope(agent):
                           has_protected_content=False)
     await agent.incoming(await agent.db.get_business_connection("bc"), msg)
     assert "до 15:30" in agent.bot.send_message.await_args.args[1]
+
+
+async def test_sleep_offline_is_immediate(agent):
+    await handle(agent, 101, "План сплю")
+    agent.presence = AsyncMock(return_value="офлайн")
+    agent.ask = AsyncMock(return_value='{"reply":"Сейчас спит","request":false,"unknown":false}')
+    await agent.incoming(await agent.db.get_business_connection("bc"), incoming_message())
+    agent.bot.send_message.assert_awaited_once()
+    assert not await agent.db.scalar("SELECT COUNT(*) FROM agent_pending")
+    body, keyboard = await handle(agent, 101, "menu")
+    assert "Я отошёл" not in body
+    assert not any(b.callback_data in ("ag:away", "ag:back") for row in keyboard.inline_keyboard for b in row)
+
+
+def test_overnight_sleep():
+    from bot.services.agent import current_plan
+    p = {"plan_date": "2026-03-01", "plan": "10-12 работа 23-08 сплю"}
+    assert current_plan(p, datetime(2026, 3, 2, 4)) == "23-08 сплю"
+    assert not current_plan(p, datetime(2026, 3, 2, 8))

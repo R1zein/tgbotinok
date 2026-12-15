@@ -108,6 +108,17 @@ CREATE TABLE IF NOT EXISTS agent_events(
     owner INTEGER, peer INTEGER, mid INTEGER, created INTEGER, request TEXT DEFAULT '',
     answer TEXT DEFAULT '', PRIMARY KEY(owner,peer,mid)
 );
+CREATE TABLE IF NOT EXISTS agent_pending(
+    owner INTEGER, peer INTEGER, mid INTEGER, bc_id TEXT NOT NULL, due INTEGER NOT NULL,
+    PRIMARY KEY(owner,peer)
+);
+CREATE INDEX IF NOT EXISTS agent_pending_due ON agent_pending(due);
+CREATE TRIGGER IF NOT EXISTS cancel_agent_reply AFTER DELETE ON agent_events BEGIN
+    DELETE FROM agent_pending WHERE owner=OLD.owner AND peer=OLD.peer AND mid=OLD.mid;
+END;
+CREATE TRIGGER IF NOT EXISTS pause_agent AFTER UPDATE OF enabled ON agents WHEN NEW.enabled=0 BEGIN
+    DELETE FROM agent_pending WHERE owner=NEW.owner;
+END;
 CREATE TRIGGER IF NOT EXISTS revoke_agent AFTER DELETE ON agents BEGIN
     DELETE FROM agent_contacts WHERE owner=OLD.owner;
     DELETE FROM agent_jobs WHERE owner=OLD.owner;
@@ -220,10 +231,6 @@ class Database:
                     "INSERT INTO users(id,is_banned,created_at) VALUES(5395604971,1,?) "
                     "ON CONFLICT(id) DO UPDATE SET is_banned=1", (now(),))
             await self.conn.commit()
-        async with self.conn.execute("PRAGMA table_info(agents)") as cur:
-            agent_cols = {r["name"] for r in await cur.fetchall()}
-        if "away_until" not in agent_cols:
-            await self.conn.execute("ALTER TABLE agents ADD COLUMN away_until INTEGER NOT NULL DEFAULT 0")
         async with self.conn.execute("PRAGMA table_info(business_messages)") as cur:
             cols = {r["name"] for r in await cur.fetchall()}
         if "auto" not in cols:
