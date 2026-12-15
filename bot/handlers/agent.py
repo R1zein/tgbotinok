@@ -1,4 +1,6 @@
 import asyncio
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import KeyboardButton, KeyboardButtonRequestUsers, ReplyKeyboardMarkup, ReplyKeyboardRemove
 import re
 from telethon.tl.types import User
 from telethon.errors import RPCError
@@ -12,7 +14,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from ..services.agent import Agent, GAME_WORDS, INTERVAL, local_time, slot_status
 from ..services.ai import AIError
-from ..services.agent_dialog import active, configure, EXIT
+from ..services.agent_dialog import active, configure, EXIT, NeedsSelection, preview_draft
 
 router = Router(name="agent")
 HELP = """Нажми «Настройка агента» и пиши своими словами. Например, «Запомни @pasha как Пашу, это друг». Можно переслать сообщение, затем написать, как запомнить человека.
@@ -59,17 +61,28 @@ async def resolve(agent, owner, raw):
     if raw.startswith("@"):
         if not re.fullmatch(r"@[a-zA-Z0-9_]{1,32}", raw):
             raise ValueError("Проверь написание @ника или укажи Telegram ID.")
-        if not agent.userbot.ready:
-            raise ValueError("Поиск по нику пока недоступен. Укажи числовой ID из профиля в Esgram.")
-        try:
-            user = await asyncio.wait_for(agent.userbot.client.get_entity(raw), timeout=8)
-        except ValueError:
-            raise ValueError("Telegram не нашёл такой @ник. Проверь его или укажи числовой ID.") from None
-        except (RPCError, OSError, TimeoutError, RuntimeError):
-            raise ValueError("Telegram не ответил на поиск. Повтори позже или укажи числовой ID.") from None
-        if not isinstance(user, User) or user.bot or user.deleted:
-            raise ValueError("Нужен личный аккаунт пользователя Telegram.")
-        return user.id
+        if agent.userbot.ready:
+            try:
+                user = await asyncio.wait_for(agent.userbot.client.get_entity(raw), timeout=8)
+            except (ValueError, RPCError, OSError, TimeoutError, RuntimeError):
+                pass
+            else:
+                if not isinstance(user, User) or user.bot or user.deleted:
+                    raise ValueError("Нужен личный аккаунт пользователя Telegram.")
+                return user.id
+        # Stale usernames can change hands. Only use cached IDs after Telegram verifies them.
+        candidates = await db.fetchall(
+            "SELECT DISTINCT m.chat_id FROM business_messages m JOIN business_connections b ON b.id=m.bc_id "
+            "WHERE b.user_id=? AND b.enabled=1 AND m.from_id=m.chat_id AND m.from_username=? COLLATE NOCASE "
+            "AND m.chat_id>0 LIMIT 3", (owner, raw[1:]))
+        for row in candidates:
+            try:
+                chat = await asyncio.wait_for(agent.bot.get_chat(row[0]), timeout=4)
+            except (TelegramAPIError, OSError, TimeoutError):
+                continue
+            if chat.type == "private" and chat.id == row[0] and (chat.username or "").casefold() == raw[1:].casefold():
+                return chat.id
+        raise NeedsSelection("Не смог подтвердить ник. В «Настройке агента» можно выбрать человека через Telegram.")
     else:
         contacts = await db.fetchall("SELECT * FROM agent_contacts WHERE owner=?", (owner,))
         matches = [c["peer"] for c in contacts if raw.casefold() == c["name"].casefold() or
@@ -270,6 +283,16 @@ async def answer(message, uid, text, agent):
         body, markup = str(exc), keyboard(EXIT) if active(agent, uid) else HOME
     except (AIError, TimeoutError):
         body, markup = "ИИ сейчас не ответил. Повтори позже.", keyboard(EXIT) if active(agent, uid) else HOME
+    session = active(agent, uid)
+    if not session and text in ("выход", "готово", "стоп", "finish"):
+        markup = ReplyKeyboardRemove()
+    if session and session.get("selection"):
+        request_id, nick, _ = session["selection"]
+        picker = KeyboardButtonRequestUsers(request_id=request_id, user_is_bot=False, max_quantity=1,
+                                            request_username=True, request_name=True)
+        markup = ReplyKeyboardMarkup(keyboard=[
+            [KeyboardButton(text="Выбрать пользователя", request_users=picker)],
+            [KeyboardButton(text="Завершить настройку")]], resize_keyboard=True, one_time_keyboard=True)
     await message.answer("ESG · Агент\n" + body[:3950], reply_markup=markup, parse_mode=None)
 
 
@@ -291,10 +314,51 @@ async def setup_text(message: Message, agent: Agent = None):
     from aiogram.dispatcher.event.bases import SkipHandler
     uid = message.from_user.id
     if not agent or not active(agent, uid):
+        if message.users_shared or message.text == "Завершить настройку":
+            return await message.answer("Режим настройки закрыт. Для новой настройки открой /agent.", reply_markup=ReplyKeyboardRemove())
         raise SkipHandler
     if (message.text or "").startswith("/") or not await agent.profile(uid) or await agent.db.is_banned(uid):
         agent.setup.pop(uid, None)
         raise SkipHandler
+    session = active(agent, uid)
+    if message.text == "Завершить настройку":
+        agent.setup.pop(uid, None)
+        return await message.answer("Настройка завершена.", reply_markup=ReplyKeyboardRemove())
+    if message.users_shared or (session.get("selection") and (
+            message.forward_origin or message.contact or re.fullmatch(r"[1-9]\d{0,15}", message.text or ""))):
+        async with agent.setup_locks[uid % 64]:
+            session = active(agent, uid)
+            selection = session and session.get("selection")
+            shared = message.users_shared
+            if not selection or (shared and (shared.request_id != selection[0] or len(shared.users) != 1)):
+                return await message.answer("Выбор устарел. Открой настройку заново.")
+            _, nick, value = selection
+            author = getattr(message.forward_origin, "sender_user", None)
+            if shared:
+                author = shared.users[0]
+                peer = author.user_id
+            elif message.forward_origin:
+                peer = getattr(author, "id", None)
+            elif message.contact:
+                peer = message.contact.user_id
+            else:
+                peer = int(message.text)
+            username = getattr(author, "username", None)
+            if not peer or peer == uid or getattr(author, "is_bot", False):
+                return await message.answer("Не вижу ID другого человека. Попробуй «Выбрать пользователя».")
+            if username and ("@" + username).casefold() != nick.casefold():
+                return await message.answer(f"Это другой ник. Выбери {nick}.", parse_mode=None)
+            session.pop("selection")
+            session.update(peer=peer, until=time.monotonic()+900)
+            profile = await agent.profile(uid)
+            if not profile:
+                return
+            label = "@" + username if username else f"Ник {nick} не подтверждён. Проверь выбранный ID."
+            body, markup = await preview_draft(agent, uid, session, f"Контакт {peer} | {value}",
+                "\n" + label + "\nКонтакт будет выбран для автоответов при офлайне.",
+                local_time(profile).date().isoformat(), keyboard)
+            await message.answer("Пользователь выбран.", reply_markup=ReplyKeyboardRemove())
+            return await message.answer("ESG · Агент\n" + body, reply_markup=markup, parse_mode=None)
     if message.forward_origin or message.contact:
         author = getattr(message.forward_origin, "sender_user", None)
         peer = message.contact.user_id if message.contact else getattr(author, "id", None)

@@ -181,3 +181,25 @@ async def test_freeform_setup(agent):
     assert not (await agent.profile(101))["all_chats"]
     await handle(agent, 101, "finish")
     assert 101 not in agent.setup
+
+
+async def test_business_username_revalidated(agent):
+    from bot.handlers.agent import resolve
+    await agent.db.cache_business_message("bc", 404, 11, 404, "Дима", "esg_support", "test",
+                                          None, None, 123)
+    agent.bot.get_chat.return_value = SimpleNamespace(id=404, username="new_owner", type="private")
+    with pytest.raises(ValueError):
+        await resolve(agent, 101, "@esg_support")
+    agent.bot.get_chat.return_value = SimpleNamespace(id=404, username="ESG_support", type="private")
+    assert await resolve(agent, 101, "@esg_support") == 404
+    with pytest.raises(ValueError):
+        await resolve(agent, 102, "@esg_support")
+
+
+async def test_esgram_id_after_failed_lookup(agent):
+    await handle(agent, 101, "setup")
+    await handle(agent, 101, "Запомни @esg_support как Я, это мой тестовый аккаунт")
+    preview, buttons = await handle(agent, 101, "404")
+    assert "404" in preview and "Я · тестовый аккаунт" in preview
+    await handle(agent, 101, buttons.inline_keyboard[0][0].callback_data[3:])
+    assert (await agent.contact(101, 404))["name"] == "Я"

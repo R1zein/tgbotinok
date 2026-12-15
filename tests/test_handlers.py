@@ -1916,3 +1916,28 @@ async def test_bot_setup_mode(env, monkeypatch):
     await feed(upd(message=msg(USER, USER, "это Иван, мой друг")))
     agent.ask.assert_awaited_once()
     assert USER not in agent.setup
+
+
+async def test_setup_picker_without_userbot(env, monkeypatch):
+    from bot.services.agent import Agent
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    dp, bot, session, db, feed = env
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    agent = Agent(bot, db, SimpleNamespace(ready=False), dp["config"])
+    dp["agent"] = agent
+    await db.execute("INSERT INTO agents(owner) VALUES(?)", (USER,))
+    agent.ask = AsyncMock()
+    await feed(cb(USER, "ag:setup", msg(USER, BOT_ID, "agent")))
+    await feed(upd(message=msg(USER, USER, "Запомни @esg_support как я, это мой тестовый аккаунт")))
+    req = session.calls[-1].reply_markup.keyboard[0][0].request_users.request_id
+    assert "Я · тестовый аккаунт" in session.calls[-1].text
+    for username in ["another", "esg_support"]:
+        await feed(upd(message=msg(USER, USER, users_shared={
+            "request_id":req, "users":[{"user_id":OTHER, "username":username}]})))
+        assert not await agent.contact(USER, OTHER)
+    save = session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data
+    await feed(cb(USER, save, msg(USER, BOT_ID, "save")))
+    contact = await agent.contact(USER, OTHER)
+    assert (contact["name"], contact["relation"]) == ("Я", "тестовый аккаунт")
+    agent.ask.assert_not_called()
