@@ -104,7 +104,7 @@ async def publish_apk(message: Message, config: Config, db: Database):
 
 @router.callback_query(F.data.startswith("adm:"))
 async def cb_admin(call: CallbackQuery, bot: Bot, db: Database, config: Config,
-                   userbot: Userbot, state: FSMContext):
+                   userbot: Userbot, state: FSMContext, agent=None):
     if not is_admin(call.from_user.id, config):
         return await call.answer("Нет доступа", show_alert=True)
     action = call.data[4:]
@@ -115,6 +115,8 @@ async def cb_admin(call: CallbackQuery, bot: Bot, db: Database, config: Config,
         uid = pending["revoke_uid"]
         await state.clear()
         await db.execute("DELETE FROM agents WHERE owner=?", (uid,))
+        if agent:
+            agent.setup.pop(uid, None)
         await call.message.edit_text(f"Доступ отозван · {uid}", reply_markup=admin_kb())
         return await call.answer()
     await state.clear()

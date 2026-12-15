@@ -72,6 +72,8 @@ class Agent:
                              ai_model=os.getenv("ESG_AGENT_MODEL", "").strip() or "gpt-4.1-mini")
         self.ai = AIClient(config)
         self.provider = "OpenAI" if key else "ИИ группового бота"
+        self.setup = {}
+        self.setup_locks = [asyncio.Lock() for _ in range(64)]
         self.locks = [asyncio.Lock() for _ in range(64)]
 
     async def profile(self, uid):
@@ -240,6 +242,9 @@ class Agent:
                                "план": profile["plan"], "чаты": data}, 1100)
 
     async def tick(self):
+        for uid, session in list(self.setup.items()):
+            if session["until"] <= time.monotonic():
+                self.setup.pop(uid, None)
         now = int(time.time())
         for p in await self.db.fetchall("SELECT * FROM agents WHERE enabled=1"):
             uid = p["owner"]

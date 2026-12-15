@@ -150,3 +150,34 @@ async def test_live_username_and_restart(agent):
     with pytest.raises(ValueError):
         await handle(agent, 101, "Контакт @bad_bot | Не человек | бот")
     assert not await agent.contact(101, 404)
+
+
+async def test_freeform_setup(agent):
+    agent.ask = AsyncMock(side_effect=[
+        '{"question":"Как его называть?"}',
+        '{"command":"Контакт 303 | Ваня | друг"}',
+        '{"command":"Контакт 303 | Иван | друг"}',
+        '{"command":"Приоритет 303 | да"}',
+        '{"command":"all"}',
+    ])
+    await handle(agent, 101, "setup")
+    assert "называть" in (await handle(agent, 101, "запомни 303 это друг"))[0]
+    _, markup = await handle(agent, 101, "пусть будет Ваня")
+    old = markup.inline_keyboard[0][0].callback_data[3:]
+    assert not await agent.contact(101, 303)
+    _, markup = await handle(agent, 101, "Лучше Иван")
+    token = markup.inline_keyboard[0][0].callback_data[3:]
+    with pytest.raises(ValueError):
+        await handle(agent, 101, old)
+    await handle(agent, 101, token)
+    assert (await agent.contact(101, 303))["name"] == "Иван"
+    with pytest.raises(ValueError):
+        await handle(agent, 101, token)
+    _, markup = await handle(agent, 101, "Дай ему высокий приоритет")
+    await handle(agent, 101, markup.inline_keyboard[0][0].callback_data[3:])
+    assert (await agent.contact(101, 303))["priority"]
+    with pytest.raises(ValueError):
+        await handle(agent, 101, "открой всё")
+    assert not (await agent.profile(101))["all_chats"]
+    await handle(agent, 101, "finish")
+    assert 101 not in agent.setup

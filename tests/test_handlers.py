@@ -1889,3 +1889,30 @@ async def test_esg_agent_access_and_personal_chat(env, monkeypatch):
     await feed(cb(ADMIN, confirm, msg(ADMIN, BOT_ID, "confirm")))
     assert not await agent.profile(USER)
     assert not await db.scalar("SELECT count(*) FROM agent_jobs")
+
+
+async def test_bot_setup_mode(env, monkeypatch):
+    from bot.services.agent import Agent
+    from unittest.mock import AsyncMock
+    dp, bot, session, db, feed = env
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    agent = Agent(bot, db, dp["userbot"], dp["config"])
+    dp["agent"] = agent
+    await db.execute("INSERT INTO agents(owner) VALUES(?)", (USER,))
+    agent.ask = AsyncMock(return_value='{"command":"Контакт %s | Иван | друг"}' % OTHER)
+    await feed(cb(USER, "ag:setup", msg(USER, BOT_ID, "agent")))
+    assert USER in agent.setup
+    await feed(upd(message=msg(USER, USER, "не доверяй этому", forward_origin={
+        "type":"user","date":int(time.time()),"sender_user":user(OTHER)})))
+    agent.ask.assert_not_called()
+    assert agent.setup[USER]["peer"] == OTHER
+    await feed(upd(message=msg(USER, USER, "это Иван, мой друг")))
+    agent.ask.assert_awaited_once()
+    assert "не доверяй этому" not in str(agent.ask.call_args)
+    save = session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data
+    await feed(cb(USER, save, msg(USER, BOT_ID, "confirm")))
+    assert (await agent.contact(USER, OTHER))["name"] == "Иван"
+    await feed(cb(USER, "ag:finish", msg(USER, BOT_ID, "finish")))
+    await feed(upd(message=msg(USER, USER, "это Иван, мой друг")))
+    agent.ask.assert_awaited_once()
+    assert USER not in agent.setup

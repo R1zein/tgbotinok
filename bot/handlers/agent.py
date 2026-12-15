@@ -12,9 +12,12 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from ..services.agent import Agent, GAME_WORDS, INTERVAL, local_time, slot_status
 from ..services.ai import AIError
+from ..services.agent_dialog import active, configure, EXIT
 
 router = Router(name="agent")
-HELP = """Напиши агенту в личку или в поле Esgram. Примеры:
+HELP = """Нажми «Настройка агента» и пиши своими словами. Например, «Запомни @pasha как Пашу, это друг». Можно переслать сообщение, затем написать, как запомнить человека.
+
+Для ручного ввода вне режима настройки:
 
 Имя Егор
 Пояс +03:00
@@ -43,7 +46,7 @@ def keyboard(rows):
     ])
 
 
-HOME = keyboard([[("Настройки", "menu"), ("Контакты", "contacts")],
+HOME = keyboard([[("Настройка агента", "setup")], [("Настройки", "menu"), ("Контакты", "contacts")],
                  [("Мой день", "day"), ("План недели", "week")],
                  [("Поручения", "jobs"), ("Как настроить", "help")]])
 
@@ -73,6 +76,8 @@ async def resolve(agent, owner, raw):
                    (c["name"].casefold().endswith("а") and raw.casefold() == c["name"][:-1].casefold() + "е")]
         if len(matches) == 1:
             return matches[0]
+        if len(matches) > 1:
+            raise ValueError("Есть несколько контактов с таким именем. Пришли @ник или ID.")
     raise ValueError("Укажи числовой Telegram ID или @ник пользователя.")
 
 
@@ -82,9 +87,11 @@ def clock(hour, minute):
     return int(hour), int(minute or 0)
 
 
-async def handle(agent: Agent, uid, text):
+async def handle(agent: Agent, uid, text, direct=False):
     db = agent.db
     p = await agent.profile(uid)
+    if not p:
+        agent.setup.pop(uid, None)
     if await db.is_banned(uid):
         return "Использование бота ограничено администратором.", None
     if not p:
@@ -92,6 +99,8 @@ async def handle(agent: Agent, uid, text):
     local = local_time(p)
     today = local.date().isoformat()
     raw = text.strip()
+    if not direct and (raw in ("setup", "finish") or raw.startswith(("save:", "discard:")) or active(agent, uid)):
+        return await configure(agent, uid, raw, p, handle, resolve, keyboard, SCHEDULE)
     raw = re.sub(r"^(план(?: на сегодня)?|контакт)(?:\s*:\s*|\s+)",
                  lambda m: "План " if m[1].casefold().startswith("план") else "Контакт ", raw, flags=re.I)
     if INTERVAL.match(raw):
@@ -108,8 +117,8 @@ async def handle(agent: Agent, uid, text):
                  f"{agent.provider} · {agent.ai.config.ai_model} — " + ("ключ задан" if agent.ai.config.ai_configured else "нет ключа на сервере"),
                  "Отвечаю только выбранным контактам при подтверждённом офлайне. Для ответов передаю провайдеру ИИ последние реплики этого чата и разрешённые сведения. История агента хранится 7 дней.",
                  "Сообщения вроде «Я играю в КС» учитываю как занятость на час. Для плана недели — " + ("все доступные бизнес-чаты" if p["all_chats"] else "только выбранные контакты") + ".",
-                 "Для начала напиши «Имя Егор», затем «Контакт @pasha | Паша | друг»."]
-        rows = [[("Приостановить", "off") if enabled else ("Включить агента", "on")],
+                 "Нажми «Настройка агента» и напиши «Меня зовут Егор» или «Запомни @pasha как Пашу, он мой друг»."]
+        rows = [[("Настройка агента", "setup")], [("Приостановить", "off") if enabled else ("Включить агента", "on")],
                 [("Контакты", "contacts"), ("Как настроить", "help")],
                 [("Мой день", "day"), ("Поручения", "jobs")],
                 [("План недели", "week")],
@@ -125,7 +134,7 @@ async def handle(agent: Agent, uid, text):
         await db.execute("UPDATE agents SET enabled=? WHERE owner=?", (int(cmd == "on"), uid))
         if cmd == "off":
             await db.execute("UPDATE agent_jobs SET status='cancelled' WHERE owner=? AND status='pending'", (uid,))
-        return await handle(agent, uid, "menu")
+        return await handle(agent, uid, "menu", direct=True)
     if cmd in ("all", "limited"):
         await db.execute("UPDATE agents SET all_chats=? WHERE owner=?", (int(cmd == "all"), uid))
         return ("Для плана недели провайдер ИИ получит до 100 последних текстов из доступных бизнес-чатов." if cmd == "all"
@@ -134,7 +143,7 @@ async def handle(agent: Agent, uid, text):
         rows = await db.fetchall("SELECT * FROM agent_contacts WHERE owner=? ORDER BY priority DESC,name", (uid,))
         body = [f"{c['name']} · {c['peer']} · {c['relation']} · расписание: {c['share'] if c['share'] != 'нет' else 'скрыто'}" +
                 (" · высокий приоритет" if c["priority"] else "") + (" · ограничен" if c["restricted"] else "") + ("\n" + c["scenario"] if c["scenario"] else "") for c in rows]
-        return "\n\n".join(body + ["Добавить или обновить контакт\nКонтакт @pasha | Паша | друг\nПодойдут также ссылка t.me или числовой ID. Запускать бота собеседнику не нужно."]), HOME
+        return "\n\n".join(body + ["Нажми «Настройка агента» и напиши «Запомни @pasha как Пашу, он мой друг».\nПодойдут также ссылка t.me или числовой ID. Запускать бота собеседнику не нужно."]), HOME
     if cmd in ("day", "план", "план дня", "план на сегодня", "мой день"):
         plan = p["plan"] if p["plan_date"] == today else "Плана пока нет."
         activity = p["activity"] if p["busy_until"] > time.time() else ""
@@ -187,7 +196,7 @@ async def handle(agent: Agent, uid, text):
         if not plan or len(plan) > 2000:
             raise ValueError("Нужен план до 2000 знаков. Предыдущий план сохранён.")
         await db.execute("UPDATE agents SET plan_date=?,plan=? WHERE owner=?", (today, plan, uid))
-        return await handle(agent, uid, "day")
+        return await handle(agent, uid, "day", direct=True)
     elif cmd == "свободен":
         await db.execute("UPDATE agents SET busy_until=?,activity='свободен' WHERE owner=?", (int(time.time()) + 3600, uid))
         return "В течение часа буду учитывать, что ты свободен.", HOME
@@ -207,7 +216,7 @@ async def handle(agent: Agent, uid, text):
         await db.execute("INSERT INTO agent_contacts(owner,peer,name,relation) VALUES(?,?,?,?) "
                          "ON CONFLICT(owner,peer) DO UPDATE SET name=excluded.name,relation=excluded.relation",
                          (uid, peer, parts[1], parts[2]))
-        return f"Контакт сохранён · {parts[1]} ({peer}) · {parts[2]}\n" + (await handle(agent, uid, "contacts"))[0], HOME
+        return f"Контакт сохранён · {parts[1]} ({peer}) · {parts[2]}\n" + (await handle(agent, uid, "contacts", direct=True))[0], HOME
     elif cmd.startswith("убрать "):
         peer = await resolve(agent, uid, raw[7:].strip())
         if not await agent.contact(uid, peer):
@@ -243,31 +252,62 @@ async def handle(agent: Agent, uid, text):
     else:
         raise ValueError("Не понял настройку. Нажми «Как настроить».")
     if cmd.startswith(("приоритет ", "доступ ", "сценарий ", "убрать ")):
-        return await handle(agent, uid, "contacts")
-    return await handle(agent, uid, "menu")
+        return await handle(agent, uid, "contacts", direct=True)
+    return await handle(agent, uid, "menu", direct=True)
 
 
-async def respond(message, uid, text, agent):
+async def respond(message, uid, text, agent, *, navigation=False):
+    async with agent.setup_locks[uid % 64]:
+        if navigation:
+            agent.setup.pop(uid, None)
+        await answer(message, uid, text, agent)
+
+
+async def answer(message, uid, text, agent):
     try:
         body, markup = await handle(agent, uid, text)
     except ValueError as exc:
-        body, markup = str(exc), HOME
+        body, markup = str(exc), keyboard(EXIT) if active(agent, uid) else HOME
     except (AIError, TimeoutError):
-        body, markup = "ИИ сейчас не ответил. Повтори позже.", HOME
+        body, markup = "ИИ сейчас не ответил. Повтори позже.", keyboard(EXIT) if active(agent, uid) else HOME
     await message.answer("ESG · Агент\n" + body[:3950], reply_markup=markup, parse_mode=None)
 
 
 @router.message(Command("agent"), F.chat.type == "private")
 async def command(message: Message, command: CommandObject, agent: Agent, state: FSMContext):
     await state.clear()
-    await respond(message, message.from_user.id, command.args or "menu", agent)
+    await respond(message, message.from_user.id, command.args or "menu", agent, navigation=not command.args or command.args == "menu")
 
 
 @router.callback_query(F.data.startswith("ag:"), F.message.chat.type == "private")
 async def callback(call: CallbackQuery, agent: Agent, state: FSMContext):
     await state.clear()
     await call.answer()
-    await respond(call.message, call.from_user.id, call.data[3:], agent)
+    await respond(call.message, call.from_user.id, call.data[3:], agent, navigation=not call.data.startswith(("ag:save:", "ag:discard:", "ag:finish")))
+
+
+@router.message(StateFilter(None), F.chat.type == "private")
+async def setup_text(message: Message, agent: Agent = None):
+    from aiogram.dispatcher.event.bases import SkipHandler
+    uid = message.from_user.id
+    if not agent or not active(agent, uid):
+        raise SkipHandler
+    if (message.text or "").startswith("/") or not await agent.profile(uid) or await agent.db.is_banned(uid):
+        agent.setup.pop(uid, None)
+        raise SkipHandler
+    if message.forward_origin or message.contact:
+        author = getattr(message.forward_origin, "sender_user", None)
+        peer = message.contact.user_id if message.contact else getattr(author, "id", None)
+        if not peer or peer == uid or getattr(author, "is_bot", False):
+            body = "Не вижу ID собеседника. Пришли его @ник или ID."
+            agent.setup[uid] = {"until": time.monotonic()+900}
+        else:
+            agent.setup[uid] = {"until": time.monotonic()+900, "peer": peer}
+            body = f"Выбран собеседник {peer}. Как его запомнить?"
+        return await message.answer("ESG · Агент\n" + body, reply_markup=keyboard(EXIT))
+    if not message.text:
+        return await message.answer("Напиши настройку текстом или перешли сообщение человека.", reply_markup=keyboard(EXIT))
+    await respond(message, uid, message.text, agent)
 
 
 @router.message(StateFilter(None), F.chat.type == "private", F.text,
