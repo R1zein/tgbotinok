@@ -1,4 +1,8 @@
+import asyncio
 import re
+from telethon.tl.types import User
+from telethon.errors import RPCError
+from aiogram.fsm.context import FSMContext
 import time
 from datetime import datetime, timedelta
 
@@ -6,7 +10,7 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from ..services.agent import Agent, GAME_WORDS, local_time
+from ..services.agent import Agent, GAME_WORDS, INTERVAL, local_time, slot_status
 from ..services.ai import AIError
 
 router = Router(name="agent")
@@ -44,23 +48,32 @@ HOME = keyboard([[("Настройки", "menu"), ("Контакты", "contacts
                  [("Поручения", "jobs"), ("Как настроить", "help")]])
 
 
-async def resolve(db, owner, raw):
+async def resolve(agent, owner, raw):
+    db = agent.db
+    raw = re.sub(r"^(?:https?://)?t\.me/", "@", raw.strip().rstrip("/"), flags=re.I)
     if re.fullmatch(r"[1-9]\d{0,15}", raw):
         return int(raw)
     if raw.startswith("@"):
-        rows = await db.fetchall(
-            "SELECT DISTINCT m.chat_id FROM business_messages m JOIN business_connections b ON m.bc_id=b.id "
-            "WHERE b.user_id=? AND b.enabled=1 AND m.from_id=m.chat_id AND m.from_username=? COLLATE NOCASE LIMIT 2",
-            (owner, raw[1:]))
-        if len(rows) == 1:
-            return rows[0][0]
+        if not re.fullmatch(r"@[a-zA-Z0-9_]{1,32}", raw):
+            raise ValueError("Проверь написание @ника или укажи Telegram ID.")
+        if not agent.userbot.ready:
+            raise ValueError("Поиск по нику пока недоступен. Укажи числовой ID из профиля в Esgram.")
+        try:
+            user = await asyncio.wait_for(agent.userbot.client.get_entity(raw), timeout=8)
+        except ValueError:
+            raise ValueError("Telegram не нашёл такой @ник. Проверь его или укажи числовой ID.") from None
+        except (RPCError, OSError, TimeoutError, RuntimeError):
+            raise ValueError("Telegram не ответил на поиск. Повтори позже или укажи числовой ID.") from None
+        if not isinstance(user, User) or user.bot or user.deleted:
+            raise ValueError("Нужен личный аккаунт пользователя Telegram.")
+        return user.id
     else:
         contacts = await db.fetchall("SELECT * FROM agent_contacts WHERE owner=?", (owner,))
         matches = [c["peer"] for c in contacts if raw.casefold() == c["name"].casefold() or
                    (c["name"].casefold().endswith("а") and raw.casefold() == c["name"][:-1].casefold() + "е")]
         if len(matches) == 1:
             return matches[0]
-    raise ValueError("Укажи числовой Telegram ID или однозначный @ник из подключённого чата.")
+    raise ValueError("Укажи числовой Telegram ID или @ник пользователя.")
 
 
 def clock(hour, minute):
@@ -72,11 +85,17 @@ def clock(hour, minute):
 async def handle(agent: Agent, uid, text):
     db = agent.db
     p = await agent.profile(uid)
-    if not p or await db.is_banned(uid):
+    if await db.is_banned(uid):
+        return "Использование бота ограничено администратором.", None
+    if not p:
         return "Доступ выдаёт администратор. Твой ID " + str(uid), None
     local = local_time(p)
     today = local.date().isoformat()
     raw = text.strip()
+    raw = re.sub(r"^(план(?: на сегодня)?|контакт)(?:\s*:\s*|\s+)",
+                 lambda m: "План " if m[1].casefold().startswith("план") else "Контакт ", raw, flags=re.I)
+    if INTERVAL.match(raw):
+        raw = "План " + raw
     cmd = raw.casefold()
     if cmd in ("menu", "", "настройки"):
         conn = await db.get_user_business_connection(uid)
@@ -84,7 +103,7 @@ async def handle(agent: Agent, uid, text):
         status = await agent.presence(uid)
         enabled = bool(p["enabled"])
         title = "Включён" if enabled else "На паузе"
-        lines = [title + " · " + (p["name"] or "задай имя"), f"Местное время {local:%H:%M} · напоминание {p['reminder'] or 'выкл'}",
+        lines = [title + " · " + (p["name"] or "задай имя"), "Доступ к агенту выдан", f"Местное время {local:%H:%M} · напоминание {p['reminder'] or 'выкл'}",
                  "Статус Telegram — " + status, "Ассистент чатов — " + ("подключён" if connected else "нужны права ответа"),
                  f"{agent.provider} · {agent.ai.config.ai_model} — " + ("ключ задан" if agent.ai.config.ai_configured else "нет ключа на сервере"),
                  "Отвечаю только выбранным контактам при подтверждённом офлайне. Для ответов передаю провайдеру ИИ последние реплики этого чата и разрешённые сведения. История агента хранится 7 дней.",
@@ -106,21 +125,22 @@ async def handle(agent: Agent, uid, text):
         await db.execute("UPDATE agents SET enabled=? WHERE owner=?", (int(cmd == "on"), uid))
         if cmd == "off":
             await db.execute("UPDATE agent_jobs SET status='cancelled' WHERE owner=? AND status='pending'", (uid,))
-        return ("Включён. Для автоответов нужен видимый статус офлайн." if cmd == "on" else "На паузе. Отложенные отправки отменены."), HOME
+        return await handle(agent, uid, "menu")
     if cmd in ("all", "limited"):
         await db.execute("UPDATE agents SET all_chats=? WHERE owner=?", (int(cmd == "all"), uid))
         return ("Для плана недели провайдер ИИ получит до 100 последних текстов из доступных бизнес-чатов." if cmd == "all"
                 else "Для плана используются только выбранные контакты."), HOME
     if cmd == "contacts":
         rows = await db.fetchall("SELECT * FROM agent_contacts WHERE owner=? ORDER BY priority DESC,name", (uid,))
-        body = [f"{c['name']} · {c['peer']} · {c['relation']} · доступ {c['share']}" +
+        body = [f"{c['name']} · {c['peer']} · {c['relation']} · расписание: {c['share'] if c['share'] != 'нет' else 'скрыто'}" +
                 (" · высокий приоритет" if c["priority"] else "") + (" · ограничен" if c["restricted"] else "") + ("\n" + c["scenario"] if c["scenario"] else "") for c in rows]
-        return "\n\n".join(body + ["Добавить контакт\nКонтакт @pasha | Паша | друг\nДля настроек нажми «Как настроить»."]), HOME
-    if cmd == "day":
+        return "\n\n".join(body + ["Добавить или обновить контакт\nКонтакт @pasha | Паша | друг\nПодойдут также ссылка t.me или числовой ID. Запускать бота собеседнику не нужно."]), HOME
+    if cmd in ("day", "план", "план дня", "план на сегодня", "мой день"):
         plan = p["plan"] if p["plan_date"] == today else "Плана пока нет."
         activity = p["activity"] if p["busy_until"] > time.time() else ""
-        return f"{local:%d.%m · %H:%M}\n{plan}\n{activity}\nНапиши «План 8–11 тренировка, в 12 дома».", HOME
-    if cmd == "week":
+        status = activity or slot_status(plan, local)
+        return f"Мой день · {local:%d.%m · %H:%M}\n{plan}\nСейчас · {status}\n\nЧтобы заменить план, напиши «План 8–11 тренировка, в 12 дома» или ответь на это сообщение.", HOME
+    if cmd in ("week", "план недели", "план на неделю"):
         if not p["enabled"]:
             raise ValueError("Сначала включи агента.")
         return await agent.weekly(p), HOME
@@ -136,7 +156,7 @@ async def handle(agent: Agent, uid, text):
         day, h, m, who, body = match.groups()
         hour, minute = clock(h, m)
         due = local.replace(hour=hour, minute=minute, second=0, microsecond=0) + timedelta(days=int(day.lower()=="завтра"))
-        peer = await resolve(db, uid, who)
+        peer = await resolve(agent, uid, who)
         c = await agent.contact(uid, peer)
         if c and (c["restricted"] == 1 or c["restricted"] == 2 and GAME_WORDS.search(body)):
             raise ValueError("Для этого контакта действует запрет. Сначала явно задай доступ.")
@@ -163,7 +183,11 @@ async def handle(agent: Agent, uid, text):
     elif cmd.startswith("имя ") and 0 < len(raw[4:].strip()) <= 50:
         await db.execute("UPDATE agents SET name=? WHERE owner=?", (raw[4:].strip(), uid))
     elif cmd.startswith("план "):
-        await db.execute("UPDATE agents SET plan_date=?,plan=? WHERE owner=?", (today, raw[5:][:2000], uid))
+        plan = raw[5:].strip()
+        if not plan or len(plan) > 2000:
+            raise ValueError("Нужен план до 2000 знаков. Предыдущий план сохранён.")
+        await db.execute("UPDATE agents SET plan_date=?,plan=? WHERE owner=?", (today, plan, uid))
+        return await handle(agent, uid, "day")
     elif cmd == "свободен":
         await db.execute("UPDATE agents SET busy_until=?,activity='свободен' WHERE owner=?", (int(time.time()) + 3600, uid))
         return "В течение часа буду учитывать, что ты свободен.", HOME
@@ -177,18 +201,20 @@ async def handle(agent: Agent, uid, text):
         parts = [v.strip() for v in raw[8:].split("|")]
         if len(parts) != 3 or not all(parts) or len(parts[1]) > 50 or len(parts[2]) > 250:
             raise ValueError("Пример: Контакт @pasha | Паша | близкий друг")
-        peer = await resolve(db, uid, parts[0])
+        peer = await resolve(agent, uid, parts[0])
         if peer == uid:
             raise ValueError("Выбери собеседника.")
         await db.execute("INSERT INTO agent_contacts(owner,peer,name,relation) VALUES(?,?,?,?) "
                          "ON CONFLICT(owner,peer) DO UPDATE SET name=excluded.name,relation=excluded.relation",
                          (uid, peer, parts[1], parts[2]))
-        return f"{parts[1]} · {peer}. Доступ к расписанию — {(await agent.contact(uid,peer))['share']}.", HOME
+        return f"Контакт сохранён · {parts[1]} ({peer}) · {parts[2]}\n" + (await handle(agent, uid, "contacts"))[0], HOME
     elif cmd.startswith("убрать "):
-        peer = await resolve(db, uid, raw[7:].strip())
+        peer = await resolve(agent, uid, raw[7:].strip())
+        if not await agent.contact(uid, peer):
+            raise ValueError("Этого контакта нет в твоём списке.")
         await db.execute("DELETE FROM agent_contacts WHERE owner=? AND peer=?", (uid, peer))
     elif match := re.fullmatch(r"(\S+) не говори (.+)", raw, re.I):
-        peer = await resolve(db, uid, match[1])
+        peer = await resolve(agent, uid, match[1])
         if not await agent.contact(uid, peer):
             raise ValueError("Укажи сохранённое имя или ID.")
         games = bool(GAME_WORDS.search(match[2]))
@@ -201,7 +227,7 @@ async def handle(agent: Agent, uid, text):
         return f"Скрыты {subject}. История и сценарий исключены из ответов, связанные поручения отменены. Команда «Доступ» снимает ограничение.", HOME
     elif match := re.fullmatch(r"(сценарий|приоритет|доступ) (.+?)\s*\|\s*(.{1,900})", raw, re.I | re.S):
         kind, who, value = match.groups()
-        peer = await resolve(db, uid, who.strip())
+        peer = await resolve(agent, uid, who.strip())
         if not await agent.contact(uid, peer):
             raise ValueError("Сначала добавь контакт.")
         kind = kind.casefold()
@@ -216,7 +242,9 @@ async def handle(agent: Agent, uid, text):
             raise ValueError("Приоритет — да или нет. Доступ — нет, занятость или подробно.")
     else:
         raise ValueError("Не понял настройку. Нажми «Как настроить».")
-    return "Сохранено.", HOME
+    if cmd.startswith(("приоритет ", "доступ ", "сценарий ", "убрать ")):
+        return await handle(agent, uid, "contacts")
+    return await handle(agent, uid, "menu")
 
 
 async def respond(message, uid, text, agent):
@@ -230,24 +258,29 @@ async def respond(message, uid, text, agent):
 
 
 @router.message(Command("agent"), F.chat.type == "private")
-async def command(message: Message, command: CommandObject, agent: Agent):
+async def command(message: Message, command: CommandObject, agent: Agent, state: FSMContext):
+    await state.clear()
     await respond(message, message.from_user.id, command.args or "menu", agent)
 
 
 @router.callback_query(F.data.startswith("ag:"), F.message.chat.type == "private")
-async def callback(call: CallbackQuery, agent: Agent):
+async def callback(call: CallbackQuery, agent: Agent, state: FSMContext):
+    await state.clear()
     await call.answer()
     await respond(call.message, call.from_user.id, call.data[3:], agent)
 
 
 @router.message(StateFilter(None), F.chat.type == "private", F.text,
-                F.text.regexp(ACTION) | F.reply_to_message.text.startswith("ESG · План дня"))
+                F.text.strip().regexp(ACTION) | F.text.strip().regexp(r"(?i)^(?:(?:план|контакт)\s*:|план$|мой день$)") |
+                F.text.strip().regexp("^" + INTERVAL.pattern) |
+                F.reply_to_message.text.startswith(("ESG · План дня", "ESG · Агент\nМой день")))
 async def instructions(message: Message, agent: Agent = None):
     if agent is None or not await agent.profile(message.from_user.id):
         from aiogram.dispatcher.event.bases import SkipHandler
         raise SkipHandler
     reply = message.reply_to_message
     text = message.text
-    if reply and reply.from_user and reply.from_user.id == message.bot.id and (reply.text or "").startswith("ESG · План дня"):
+    if reply and reply.from_user and reply.from_user.id == message.bot.id and (reply.text or "").startswith(
+            ("ESG · План дня", "ESG · Агент\nМой день")) and not ACTION.match(text.strip()) and not re.match(r"(?:план|контакт):", text.strip(), re.I):
         text = "План " + text
     await respond(message, message.from_user.id, text, agent)

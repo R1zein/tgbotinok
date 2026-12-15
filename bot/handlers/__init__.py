@@ -28,8 +28,8 @@ from . import (
 def get_routers() -> list[Router]:
     # Порядок важен: FSM и команды раньше, «ловящие всё» RP-действия — в конце
     return [
-        admin.router,
         agent.router,
+        admin.router,
         start.router,
         usernames.router,
         gifts.router,

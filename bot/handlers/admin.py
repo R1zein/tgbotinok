@@ -108,6 +108,15 @@ async def cb_admin(call: CallbackQuery, bot: Bot, db: Database, config: Config,
     if not is_admin(call.from_user.id, config):
         return await call.answer("Нет доступа", show_alert=True)
     action = call.data[4:]
+    if action.startswith("revoke_agent:"):
+        pending = await state.get_data()
+        if pending.get("revocation") != action:
+            return await call.answer("Подтверждение устарело", show_alert=True)
+        uid = pending["revoke_uid"]
+        await state.clear()
+        await db.execute("DELETE FROM agents WHERE owner=?", (uid,))
+        await call.message.edit_text(f"Доступ отозван · {uid}", reply_markup=admin_kb())
+        return await call.answer()
     await state.clear()
     if action == "main":
         await call.message.edit_text("🛠 <b>Админ-панель</b>", reply_markup=admin_kb())
@@ -309,7 +318,10 @@ async def agent_access(message: Message, db: Database, config: Config, state: FS
         await db.execute("INSERT OR IGNORE INTO agents(owner) VALUES(?)", (uid,))
         result = "Доступ выдан"
     else:
-        await db.execute("DELETE FROM agents WHERE owner=?", (uid,))
-        result = "Доступ отозван"
+        action = f"revoke_agent:{message.message_id}:{uid}"
+        await state.update_data(revocation=action, revoke_uid=uid)
+        return await message.answer(f"Отозвать доступ у {uid}? Настройки, контакты и поручения будут удалены.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [button("Отозвать и удалить", action)], [button("Отмена", "main")]]))
     await state.clear()
     await message.answer(f"{result} · {uid}", reply_markup=admin_kb())

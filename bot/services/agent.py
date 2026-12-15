@@ -20,14 +20,25 @@ def local_time(profile):
     return datetime.now(timezone(timedelta(minutes=profile["offset"])))
 
 
-def current_slot(schedule, local):
-    """Only explicit intervals imply occupancy. A single time is a note."""
-    for match in re.finditer(r"(?<!\d)(\d{1,2})(?::(\d\d))?\s*[-–—±]+\s*(\d{1,2})(?::(\d\d))?(?!\d)", schedule):
+INTERVAL = re.compile(r"(?<!\d)(\d{1,2})(?::(\d\d))?\s*[-–—±]+\s*(\d{1,2})(?::(\d\d))?(?!\d)")
+
+
+def slot_status(schedule, local):
+    slots = list(INTERVAL.finditer(schedule))
+    for index, match in enumerate(slots):
         h, m, end, minute = (int(x or 0) for x in match.groups())
         if h < 24 and m < 60 and minute < 60 and (end < 24 or end == 24 and not minute):
             if h * 60 + m <= local.hour * 60 + local.minute < end * 60 + minute:
-                return True
-    return False
+                stop = slots[index + 1].start() if index + 1 < len(slots) else len(schedule)
+                label = schedule[match.end():stop].strip(" :–—-").casefold()
+                if re.match(r"(?:свобод(?:ен|на|но)|не занят[а]?|свободное время)\b", label):
+                    return "свободен"
+                return "занят"
+    return "неизвестна"
+
+
+def current_slot(schedule, local):
+    return slot_status(schedule, local) == "занят"
 
 
 GAME_WORDS = re.compile(r"игр|гейм|катк|дот[ауые]|дискорд|стим|майнкрафт|\b(?:кс2?|cs2?|дс|steam|discord|valorant|dota2?)\b", re.I)
@@ -42,7 +53,7 @@ def shared_facts(profile, contact, local):
         plan = ", ".join(part for part in re.split(r"[,;\n]", plan) if not GAME_WORDS.search(part))
         if GAME_WORDS.search(profile["activity"]):
             busy = False
-    result = {"занятость": "занят" if busy or current_slot(plan, local) else "неизвестна"}
+    result = {"занятость": "занят" if busy else slot_status(plan, local)}
     if busy and profile["activity"] == "свободен":
         result["занятость"] = "свободен"
     if contact["share"] == "подробно":

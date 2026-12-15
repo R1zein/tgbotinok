@@ -1876,9 +1876,16 @@ async def test_esg_agent_access_and_personal_chat(env, monkeypatch):
     await feed(cb(USER, "ag:on", msg(USER, BOT_ID, "agent")))
     assert (await agent.profile(USER))["enabled"]
     assert (await agent.contact(USER, OTHER))["name"] == "Паша"
+    for text in ["19-20 репетитор 20-22 свободен 22-24 сплю", "План: 9-12 дома", "План\n10-11 зал"]:
+        await feed(upd(message=msg(USER, USER, text)))
+        assert (await agent.profile(USER))["plan"] == text.split("План")[-1].strip(": \n")
+        assert (await agent.profile(USER))["plan"] in session.calls[-1].text
     await feed(upd(message=msg(USER, USER, "Завтра в 12 напиши Паша что я дома")))
     assert await db.scalar("SELECT body FROM agent_jobs") == "я дома"
     await feed(cb(ADMIN, "adm:agents", msg(ADMIN, BOT_ID, "admin")))
     await feed(upd(message=msg(ADMIN, ADMIN, f"-{USER}")))
+    assert await agent.profile(USER)
+    confirm = session.calls[-1].reply_markup.inline_keyboard[0][0].callback_data
+    await feed(cb(ADMIN, confirm, msg(ADMIN, BOT_ID, "confirm")))
     assert not await agent.profile(USER)
     assert not await db.scalar("SELECT count(*) FROM agent_jobs")

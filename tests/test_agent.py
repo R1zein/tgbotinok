@@ -122,3 +122,31 @@ async def test_online_before_send(agent):
                               message_id=20, date=datetime.now(timezone.utc), has_protected_content=False)
     await agent.incoming(await agent.db.get_business_connection("bc"), request)
     agent.bot.send_message.assert_not_called()
+
+
+async def test_live_username_and_restart(agent):
+    from telethon.tl.types import User
+    client = AsyncMock()
+    client.get_entity.return_value = User(id=303, username="esg_support")
+    agent.userbot = SimpleNamespace(ready=True, client=client)
+    await handle(agent, 101, "Контакт @esg_support | Я | тестовый")
+    client.get_entity.assert_awaited_once_with("@esg_support")
+    await handle(agent, 101, "Приоритет Я | да")
+    await handle(agent, 101, "Контакт https://t.me/esg_support | Друг | близкий")
+    plan = "19-20 репетитор 20-22 свободен 22-24 сплю"
+    await handle(agent, 101, plan)
+    assert plan in (await handle(agent, 101, "План дня"))[0]
+    await agent.db.close()
+    await agent.db.connect()
+    profile = await agent.profile(101)
+    assert profile["enabled"] and profile["plan"] == plan
+    contact = await agent.contact(101, 303)
+    assert contact["priority"] and contact["name"] == "Друг"
+    await handle(agent, 101, "Доступ Друг | занятость")
+    contact = await agent.contact(101, 303)
+    for hour, expected in [(19, "занят"), (20, "свободен"), (22, "занят")]:
+        assert shared_facts(profile, contact, local_time(profile).replace(hour=hour))["занятость"] == expected
+    client.get_entity.return_value = User(id=404, bot=True)
+    with pytest.raises(ValueError):
+        await handle(agent, 101, "Контакт @bad_bot | Не человек | бот")
+    assert not await agent.contact(101, 404)
