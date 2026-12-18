@@ -42,8 +42,6 @@ MEDIA_NAMES = {
     "video_note": "кружок", "audio": "аудио", "sticker": "стикер", "document": "файл",
 }
 DISAPPEARING_TYPES = ("photo", "video", "voice", "video_note")
-# Время запуска процесса: всё обычное медиа, пришедшее позже, бот гарантированно закэшировал
-STARTED_AT = time.time()
 SELF_DELETED_TTL = 300
 
 MUTE_CMDS = {"mute", "мут", "заглушить"}
@@ -283,6 +281,8 @@ async def on_business_message(message: Message, bot: Bot, db: Database, config: 
             await echo(bot, bc_id, message)
         return
 
+    if settings["biz_disappearing"] and message.reply_to_message and not message.sender_business_bot:
+        await check_disappearing(message, bot, db, conn)
     if agent and not message.sender_business_bot:
         await agent.activity(owner_id, message)
     if settings["biz_deletes"]:
@@ -292,8 +292,6 @@ async def on_business_message(message: Message, bot: Bot, db: Database, config: 
       if await dot_command(message, bot, db, conn, settings, mode, config, text, stt=stt):
           return
           
-    if settings["biz_disappearing"] and message.reply_to_message:
-        await check_disappearing(message, bot, db, conn)
     await apply_style(message, bot, conn, mode["style"], settings.get("msg_format", "none"))
 
 
@@ -532,14 +530,14 @@ async def check_disappearing(message: Message, bot: Bot, db: Database, conn) -> 
     if mtype not in DISAPPEARING_TYPES:
         return
     cached = await db.get_business_message(conn["id"], reply.chat.id, reply.message_id)
-    if cached and cached["file_id"]:
-        return  # обычное медиа, уже было в кэше
-    # Telegram не помечает исчезающее медиа. Признак — его нет в кэше, хотя бот в момент отправки
-    # уже работал и был подключён (обычное медиа тогда закэшировалось бы). Медиа, отправленное
-    # до подключения или пока бот был выключен, не трогаем — иначе обычное фото выдаётся за временное.
-    sent_at = _ts(reply.date)
-    if sent_at < STARTED_AT - 1 or sent_at < (conn["updated_at"] or 0) - 1:
-        return
+    # Отсутствие в кэше — косвенный признак. Перезапуск не меняет дату подключения.
+    explicit = (message.text or "").strip() == "."
+    timed = bool(getattr(reply, "ttl_seconds", None) or getattr(reply, "is_view_once", False))
+    if not explicit:
+        if cached and (cached["media_saved"] or (cached["file_id"] and not timed)):
+            return
+        if not timed and not cached and _ts(reply.date) < (conn["updated_at"] or 0) - 1:
+            return
     u = reply.from_user
     # Telegram не сообщает, исчезающее ли медиа, поэтому подпись нейтральная
     caption = f"💾 <b>Сохранено: {MEDIA_NAMES[mtype]}</b>\n👤 {who(u.id, u.full_name, u.username)}"
@@ -549,8 +547,11 @@ async def check_disappearing(message: Message, bot: Bot, db: Database, conn) -> 
         await send_media(bot, conn["user_chat_id"], mtype, fid, caption)
     except Exception:  # noqa: BLE001
         log.exception("Не удалось сохранить медиа из ответа")
+        await safe_send(bot, conn["user_chat_id"], "Не удалось получить медиа из ответа в Telegram.")
         return
     await cache(db, reply, conn["id"])
+    await db.execute("UPDATE business_messages SET media_saved=1 WHERE bc_id=? AND chat_id=? AND message_id=?",
+                     (conn["id"], reply.chat.id, reply.message_id))
 
 
 @router.callback_query(F.data.startswith("bmute:"))
@@ -674,16 +675,19 @@ async def on_business_deleted(event: BusinessMessagesDeleted, bot: Bot, db: Data
     settings = await db.get_user_settings(owner_id)
     deleted = set(event.message_ids)
     suppressed = {mid for mid in deleted if _self_deleted.pop((bc_id, chat.id, mid), None)}
-    history = []
+    rows = []
     if settings["biz_deletes"] and deleted - suppressed:
         rows = await db.fetchall(
-            "SELECT * FROM business_messages WHERE bc_id=? AND chat_id=? AND auto=0 ORDER BY message_id",
+            "SELECT * FROM business_messages WHERE bc_id=? AND chat_id=? ORDER BY message_id",
             (bc_id, chat.id),
         )
-        history = [row for row in rows if row["message_id"] not in suppressed
-                   and not is_automatic(row["text"])]
-    items = [row for row in history if row["message_id"] in deleted]
-    archive_chat = items and (len(deleted) > 1 or len(items) == len(history))
+    # Telegram сообщает только ID удалённых сообщений. Сверяем их со всем чатом
+    # до фильтрации команд, автоматических сообщений и реплик владельца.
+    items = [row for row in rows if row["message_id"] in deleted and row["message_id"] not in suppressed
+             and not row["auto"] and not is_automatic(row["text"])]
+    archive_chat = bool(items) and all(row["message_id"] in deleted for row in rows)
+    for mid in deleted:
+        await db.delete_business_message(bc_id, chat.id, mid)
     if not items and settings["biz_deletes"] and deleted - suppressed:
         log.info("Удаление в бизнес-чате %s: получено %d ID, совпадений в кэше нет",
                  chat.id, len(deleted))
@@ -693,21 +697,21 @@ async def on_business_deleted(event: BusinessMessagesDeleted, bot: Bot, db: Data
         if chat.type == "private" and chat.id not in (owner_chat, owner_id):
             peer_settings = await db.get_user_settings(chat.id)
             if peer_settings["biz_deletes"] and not await db.is_banned(chat.id):
-                owner_name = next((r["from_name"] for r in reversed(history)
+                owner_name = next((r["from_name"] for r in reversed(items)
                                    if r["from_id"] == owner_id and r["from_name"]), None)
                 recipients.append((chat.id, chat.id, owner_name or "личная переписка"))
         for target, viewer_id, title in recipients:
             try:
-                await send_chat_archive(bot, target, viewer_id, title, history)
+                await send_chat_archive(bot, target, viewer_id, title, items)
             except TelegramAPIError as exc:
                 log.info("Архив бизнес-чата %s не доставлен получателю %s: %s", chat.id, target, exc)
                 if target == chat.id and target != owner_chat:
                     await safe_send(bot, owner_chat, "Архив собеседнику доставить не удалось. "
                                     "Для получения личных сообщений от бота ему нужно открыть бот "
                                     "и нажать «Старт».")
-    for mid in deleted:
-        await db.delete_business_message(bc_id, chat.id, mid)
-    if archive_chat or not items or items[0]["from_id"] == owner_id:
+        return
+    items = [row for row in items if row["from_id"] != owner_id]
+    if not items:
         return
     first = items[0]
     author = who(first["from_id"], first["from_name"], first["from_username"])

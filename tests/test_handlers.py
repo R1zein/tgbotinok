@@ -1943,7 +1943,7 @@ async def test_setup_picker_without_userbot(env, monkeypatch):
     agent.ask.assert_not_called()
 
 
-async def test_away_agent_business_flow(env, monkeypatch):
+async def test_scheduled_agent_business_flow(env, monkeypatch):
     from bot.services.agent import Agent
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -1958,17 +1958,64 @@ async def test_away_agent_business_flow(env, monkeypatch):
     await feed(upd(business_message=_bmsg(OTHER, OTHER, "Дарова")))
     assert "нет подтверждения" in agent.outcomes[OWNER][1]
     agent.ask.assert_not_called()
-    await feed(cb(OWNER, "ag:away", msg(OWNER, BOT_ID, "agent")))
-    assert (await agent.profile(OWNER))["away_until"] > time.time()
+    await db.execute("UPDATE agents SET plan='00-24 сплю', plan_date=date('now','+3 hours') WHERE owner=?", (OWNER,))
     s.clear()
     for text in ["Дарова", "Играть пойдешь"]:
         await feed(upd(business_message=_bmsg(OTHER, OTHER, text)))
+    agent.ask.assert_not_called()
+    await db.execute("UPDATE agent_pending SET due=strftime('%s','now')")
+    await agent.pending_replies()
     replies = [m for m in s.calls if getattr(m, "business_connection_id", None) == BC and type(m).__name__ == "SendMessage"]
-    assert len(replies) == 2 and replies[0].chat_id == OTHER
-    assert "отошёл" in replies[0].text
-    await feed(upd(business_message=_bmsg(OTHER, OWNER, "Я здесь")))
-    assert not (await agent.profile(OWNER))["away_until"]
+    assert len(replies) == 1 and replies[0].chat_id == OTHER
+    await db.execute("UPDATE agent_contacts SET last_reply=0")
     await feed(upd(business_message=_bmsg(OTHER, OTHER, "Привет")))
-    assert agent.ask.await_count == 2
-    await feed(upd(message=msg(OWNER, OWNER, "/agent")))
-    assert "менее минуты" in s.calls[-1].text
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, "Я здесь")))
+    assert not await db.scalar("SELECT COUNT(*) FROM agent_pending")
+    agent.ask.assert_awaited_once()
+
+
+async def test_partial_business_delete_never_exports_chat(env):
+    _, _, session, db, feed = env
+    await _connect_business(feed)
+    messages = [_bmsg(OTHER, sender, text) for sender, text in (
+        (OWNER, "один"), (OWNER, "два"), (OWNER, "три"), (OWNER, "четыре"),
+        (OTHER, "пять"), (OTHER, "остаётся"))]
+    for message in messages:
+        await feed(upd(business_message=message))
+
+    async def delete(batch):
+        session.clear()
+        await feed(upd(deleted_business_messages={
+            "business_connection_id": BC, "chat": messages[0]["chat"],
+            "message_ids": [m["message_id"] for m in batch]}))
+        assert "SendDocument" not in session.names()
+
+    await delete(messages[:3])
+    assert "SendMessage" not in session.names()
+    await delete(messages[3:5])
+    assert any("пять" in text for text in session.texts())
+    assert all("четыре" not in text and "остаётся" not in text for text in session.texts())
+    assert await db.get_business_message(BC, OTHER, messages[-1]["message_id"])
+
+
+async def test_reply_to_photo_after_restart_and_cached_media(env):
+    _, _, session, db, feed = env
+    await _connect_business(feed)
+    await db.execute("UPDATE business_connections SET updated_at=updated_at-300 WHERE id=?", (BC,))
+    photo = _bmsg(OTHER, OTHER, photo=[{"file_id": "PH", "file_unique_id": "a", "width": 1, "height": 1}])
+    photo["date"] -= 120
+    session.clear()
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, "ок", reply_to_message=photo)))
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, "ещё", reply_to_message=photo)))
+    assert session.names().count("SendPhoto") == 1
+    cached = _bmsg(OTHER, OTHER, photo=photo["photo"])
+    await feed(upd(business_message=cached))
+    session.clear()
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, ".", reply_to_message=cached)))
+    assert session.names().count("SendPhoto") == 1
+    timed = _bmsg(OTHER, OTHER, photo=photo["photo"], ttl_seconds=10)
+    await feed(upd(business_message=timed))
+    session.clear()
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, "ок", reply_to_message=timed)))
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, "ещё", reply_to_message=timed)))
+    assert session.names().count("SendPhoto") == 1

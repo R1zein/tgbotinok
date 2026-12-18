@@ -233,6 +233,10 @@ class Database:
             await self.conn.commit()
         async with self.conn.execute("PRAGMA table_info(business_messages)") as cur:
             cols = {r["name"] for r in await cur.fetchall()}
+        if "media_saved" not in cols:
+            await self.conn.execute(
+                "ALTER TABLE business_messages ADD COLUMN media_saved INTEGER NOT NULL DEFAULT 0"
+            )
         if "auto" not in cols:
             # 1 — сообщение отправил чужой бизнес-бот (его правки/удаление не показываем)
             await self.conn.execute(
