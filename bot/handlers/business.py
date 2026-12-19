@@ -12,9 +12,13 @@ import html
 import logging
 import re
 import time
+from weakref import WeakValueDictionary
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError,
+    TelegramRetryAfter, TelegramServerError,
+)
 from aiogram.types import (
     BufferedInputFile,
     BusinessConnection,
@@ -69,7 +73,7 @@ RIVAL_COOLDOWN = 30
 
 def rival_command(text: str | None) -> str | None:
     """'mute' / 'dox' — если собеседник прислал команду чужого бота, иначе None."""
-    if not text:
+    if not text or not text.strip():
         return None
     word = text.strip().split(maxsplit=1)[0].lstrip("./!").lower().split("@", 1)[0]
     if word in RIVAL_MUTE:
@@ -185,6 +189,25 @@ def is_automatic(text: str | None) -> bool:
     return bool(text) and text.lstrip().startswith(".")
 
 
+_chat_locks = WeakValueDictionary()
+_mute_warnings: dict[tuple[int, int], float] = {}
+
+
+async def retry_change(method, **kwargs):
+    """Повторяем только операции с тем же ID, не отправку новых сообщений."""
+    for attempt in range(3):
+        try:
+            return await method(**kwargs)
+        except TelegramRetryAfter as exc:
+            if attempt == 2 or exc.retry_after > 60:
+                raise
+            await asyncio.sleep(exc.retry_after + 1)
+        except (TelegramNetworkError, TelegramServerError):
+            if attempt == 2:
+                raise
+            await asyncio.sleep(2 ** attempt)
+
+
 async def delete_business(bot: Bot, bc_id: str, chat_id: int, ids: list[int]) -> bool:
     now = time.time()
     for k in [k for k, ts in _self_deleted.items() if now - ts > SELF_DELETED_TTL]:
@@ -192,11 +215,31 @@ async def delete_business(bot: Bot, bc_id: str, chat_id: int, ids: list[int]) ->
     for mid in ids:
         _self_deleted[(bc_id, chat_id, mid)] = now
     try:
-        await bot.delete_business_messages(business_connection_id=bc_id, message_ids=ids)
+        await retry_change(bot.delete_business_messages, business_connection_id=bc_id, message_ids=ids)
         return True
-    except TelegramBadRequest as e:
-        log.info("Не удалось удалить бизнес-сообщения: %s", e)
+    except TelegramAPIError as exc:
+        for mid in ids:
+            _self_deleted.pop((bc_id, chat_id, mid), None)
+        if "message to delete not found" in exc.message.lower():
+            return True
+        log.warning("Не удалось удалить сообщения чата %s: %s", chat_id, exc)
         return False
+
+
+async def delete_muted(bot, conn, message):
+    chat_id = message.chat.id
+    if await delete_business(bot, conn["id"], chat_id, [message.message_id]):
+        return
+    now = time.monotonic()
+    key = (conn["user_id"], chat_id)
+    for old in [k for k, until in _mute_warnings.items() if until <= now]:
+        del _mute_warnings[old]
+    if key not in _mute_warnings:
+        _mute_warnings[key] = now + 300
+        await safe_send(bot, conn["user_chat_id"],
+                        f"⚠️ Мут включён, но Telegram не удалил сообщение в чате {chat_id}. "
+                        "Проверь право «Удалять все сообщения» у бизнес-бота. "
+                        "Если оно включено, возможен временный сбой или лимит Telegram.")
 
 
 async def send_media(bot: Bot, chat_id: int, media_type: str, file_id: str, caption: str) -> None:
@@ -251,26 +294,36 @@ async def on_business_message(message: Message, bot: Bot, db: Database, config: 
     if not db.feature_enabled("business"):
         return
     bc_id = message.business_connection_id
-    conn = await get_connection(bot, db, bc_id)
-    if not conn or not conn["enabled"]:
-        return
-    owner_id = conn["user_id"]
+    chat_id = message.chat.id
     sender = message.from_user
-    is_owner = bool(sender and sender.id == owner_id)
-    settings = await db.get_user_settings(owner_id)
+    text = (message.text or "").strip()
+    parts = text[1:].split(maxsplit=1) if text.startswith(".") else []
+    cmd = parts[0].lower() if parts else ""
+    # aiogram обрабатывает обновления параллельно. Фиксируем мут до сетевых
+    # вызовов, чтобы следующее сообщение уже видело новое состояние.
+    async with _chat_locks.setdefault((bc_id, chat_id), asyncio.Lock()):
+        conn = await get_connection(bot, db, bc_id)
+        if not conn or not conn["enabled"]:
+            return
+        owner_id = conn["user_id"]
+        is_owner = bool(sender and sender.id == owner_id)
+        settings = await db.get_user_settings(owner_id)
+        muted = False
+        if settings["biz_mute"]:
+            if not is_owner:
+                muted = await db.is_business_muted(owner_id, chat_id)
+            elif not message.sender_business_bot and cmd in MUTE_CMDS | UNMUTE_CMDS:
+                if cmd in UNMUTE_CMDS or chat_id not in config.admin_ids:
+                    await db.set_business_mute(owner_id, chat_id, bc_id, cmd in MUTE_CMDS)
 
-    mode = await db.get_chat_mode(owner_id, message.chat.id)
-
+    if muted:
+        await delete_muted(bot, conn, message)
+        return
+    mode = await db.get_chat_mode(owner_id, chat_id)
     if not is_owner:
-        # Пункт 2: собеседник командой чужого бота пытается замутить/доксить владельца
         rk = rival_command(message.text)
         if rk and conn["can_reply"]:
-            await rival_guard(bot, bc_id, message.chat.id, rk)
-        if settings["biz_mute"] and await db.is_business_muted(owner_id, message.chat.id):
-            if agent and await agent.profile(owner_id):
-                agent.outcome(owner_id, "в этом чате включён мут")
-            await delete_business(bot, bc_id, message.chat.id, [message.message_id])
-            return
+            await rival_guard(bot, bc_id, chat_id, rk)
         await cache(db, message, bc_id)
         if agent and sender and not sender.is_bot and not message.sender_business_bot:
             if not rk and not mode["clone"]:
@@ -281,17 +334,25 @@ async def on_business_message(message: Message, bot: Bot, db: Database, config: 
             await echo(bot, bc_id, message)
         return
 
-    if settings["biz_disappearing"] and message.reply_to_message and not message.sender_business_bot:
-        await check_disappearing(message, bot, db, conn)
-    if agent and not message.sender_business_bot:
+    if message.sender_business_bot:
+        if settings["biz_deletes"]:
+            await cache(db, message, bc_id, auto=True)
+        return
+    if agent:
         await agent.activity(owner_id, message)
+    if settings["biz_disappearing"] and message.reply_to_message:
+        await check_disappearing(message, bot, db, conn)
+    if cmd:
+        try:
+            if await dot_command(message, bot, db, conn, settings, mode, config, cmd, parts[1] if len(parts) > 1 else "", stt=stt):
+                return
+        except TelegramAPIError as exc:
+            log.warning("Сбой команды в бизнес-чате %s: %s", chat_id, exc)
+            await safe_send(bot, conn["user_chat_id"],
+                            "⚠️ Telegram не подтвердил выполнение команды в ЛС. Проверь права бизнес-бота.")
+            return
     if settings["biz_deletes"]:
         await cache(db, message, bc_id)
-    text = (message.text or "").strip()
-    if is_owner and text.startswith("."):
-      if await dot_command(message, bot, db, conn, settings, mode, config, text, stt=stt):
-          return
-          
     await apply_style(message, bot, conn, mode["style"], settings.get("msg_format", "none"))
 
 
@@ -325,7 +386,7 @@ async def apply_style(message: Message, bot: Bot, conn, style: str, fmt: str) ->
         return
     remember_bot_edit(conn["user_id"], new)
     try:
-        await bot.edit_message_text(new, chat_id=message.chat.id, message_id=message.message_id,
+        await retry_change(bot.edit_message_text, text=new, chat_id=message.chat.id, message_id=message.message_id,
                                     business_connection_id=conn["id"])
     except TelegramBadRequest as e:
         log.info("Не удалось изменить сообщение владельца: %s", e)
@@ -339,11 +400,15 @@ async def flash(bot: Bot, bc_id: str, chat_id: int, message_id: int, text: str,
     """Превращает команду владельца в короткое уведомление и удаляет его через пару секунд."""
     remember_bot_edit(_bc_owner.get(bc_id, 0), text)
     try:
-        await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id,
+        await retry_change(bot.edit_message_text, text=text, chat_id=chat_id, message_id=message_id,
                                     business_connection_id=bc_id)
-    except TelegramBadRequest:
-        await delete_business(bot, bc_id, chat_id, [message_id])
-        return
+    except TelegramBadRequest as exc:
+        if "message is not modified" in exc.message.lower():
+            pass
+        else:
+            await delete_business(bot, bc_id, chat_id, [message_id])
+            await safe_send(bot, _bc_owner[bc_id], text)
+            return
 
     async def later():
         await asyncio.sleep(seconds)
@@ -431,10 +496,7 @@ async def spam(bot: Bot, bc_id: str, chat_id: int, text: str, count: int) -> Non
 
 async def dot_command(message: Message, bot: Bot, db: Database, conn, settings: dict, mode: dict,
                       config: Config,
-                      text: str, stt: Transcriber | None = None) -> bool:
-    parts = text[1:].split(maxsplit=1)
-    cmd = parts[0].lower() if parts else ""
-    raw_arg = parts[1].strip() if len(parts) > 1 else ""
+                      cmd: str, raw_arg: str, stt: Transcriber | None = None) -> bool:
     arg = raw_arg.lower()
     bc_id, chat_id, owner_id = conn["id"], message.chat.id, conn["user_id"]
     if cmd in HELP_CMDS:
@@ -454,7 +516,7 @@ async def dot_command(message: Message, bot: Bot, db: Database, conn, settings: 
         return True
     if cmd in SPAM_CMDS:
         words = raw_arg.rsplit(maxsplit=1)
-        if len(words) < 2 or not words[1].isdigit() or int(words[1]) < 1:
+        if len(words) < 2 or not words[1].isdecimal() or len(words[1]) > 9 or int(words[1]) < 1:
             await flash(bot, bc_id, chat_id, message.message_id,
                         f"🔁 Пример: <code>.спам привет 5</code> (до {SPAM_MAX} раз)")
             return True
@@ -471,15 +533,14 @@ async def dot_command(message: Message, bot: Bot, db: Database, conn, settings: 
             await bot.send_message(chat_id, "😡 Ты серьёзно хотел замутить <b>создателя</b>?",
                                    business_connection_id=bc_id)
             return True
-        await db.set_business_mute(owner_id, chat_id, bc_id, mute)
         if mute:
-            note = "" if conn["can_delete"] else \
+            note = "Его новые сообщения будут удаляться." if conn["can_delete"] else \
                 "\n⚠️ У бота нет права удалять сообщения — выдайте его в настройках чат-бота (Настройки → Telegram для бизнеса → Чат-боты)."
             kb = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="🔊 Размутить", callback_data=f"bmute:{chat_id}")
             ]])
             await bot.send_message(
-                chat_id, f"🔇 <b>Пользователь заглушен.</b>\nЕго новые сообщения будут удаляться.{note}",
+                chat_id, f"🔇 <b>Пользователь заглушен.</b>\n{note}",
                 business_connection_id=bc_id, reply_markup=kb,
             )
         else:
@@ -501,7 +562,7 @@ async def voice_to_text(message: Message, bot: Bot, conn, stt: Transcriber) -> N
 
     async def show(text: str) -> None:
         try:
-            await bot.edit_message_text(text, chat_id=chat_id, message_id=message.message_id,
+            await retry_change(bot.edit_message_text, text=text, chat_id=chat_id, message_id=message.message_id,
                                         business_connection_id=bc_id)
         except TelegramBadRequest as e:
             log.info(".текст: не удалось показать результат: %s", e)
@@ -570,8 +631,8 @@ async def cb_business_unmute(call: CallbackQuery, bot: Bot, db: Database):
             "🔊 <b>Пользователь размучен.</b>", chat_id=chat_id,
             message_id=call.message.message_id, business_connection_id=row["bc_id"],
         )
-    except TelegramBadRequest:
-        pass
+    except TelegramAPIError:
+        log.info("Не удалось обновить кнопку после размута чата %s", chat_id)
     await call.answer("Размучен")
 
 
@@ -656,11 +717,29 @@ async def send_chat_archive(bot: Bot, target: int, viewer_id: int, title: str, h
     for kind, file_id, label in attachments:
         try:
             await send_media(bot, target, kind, file_id, label)
-        except TelegramForbiddenError:
-            raise
         except TelegramAPIError as exc:
             log.warning("Не удалось отправить %s получателю %s: %s", label, target, exc)
-            await safe_send(bot, target, f"{label} — медиа недоступно")
+            if isinstance(exc, TelegramForbiddenError):
+                return
+            try:
+                await safe_send(bot, target, f"{label} — медиа недоступно")
+            except TelegramAPIError:
+                log.warning("Не удалось отправить уведомление о вложении %s", label)
+
+
+def archive_failure(exc: TelegramAPIError) -> str:
+    reason = exc.message.lower()
+    if "blocked by the user" in reason:
+        return "Собеседник заблокировал бота."
+    if "can't initiate conversation" in reason or "cannot initiate conversation" in reason:
+        return "Собеседнику нужно открыть бота и нажать «Старт»."
+    if "chat not found" in reason:
+        return "Telegram не нашёл личный чат. Если собеседник ещё не запускал бота, пусть нажмёт «Старт»."
+    if isinstance(exc, TelegramRetryAfter):
+        return "Telegram ограничил частоту отправки."
+    if isinstance(exc, (TelegramNetworkError, TelegramServerError)):
+        return "Временная ошибка сети или сервера Telegram."
+    return "Telegram отклонил отправку файла."
 
 
 @router.deleted_business_messages()
@@ -707,8 +786,7 @@ async def on_business_deleted(event: BusinessMessagesDeleted, bot: Bot, db: Data
                 log.info("Архив бизнес-чата %s не доставлен получателю %s: %s", chat.id, target, exc)
                 if target == chat.id and target != owner_chat:
                     await safe_send(bot, owner_chat, "Архив собеседнику доставить не удалось. "
-                                    "Для получения личных сообщений от бота ему нужно открыть бот "
-                                    "и нажать «Старт».")
+                                    + archive_failure(exc))
         return
     items = [row for row in items if row["from_id"] != owner_id]
     if not items:

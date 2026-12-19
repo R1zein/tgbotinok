@@ -2019,3 +2019,104 @@ async def test_reply_to_photo_after_restart_and_cached_media(env):
     await feed(upd(business_message=_bmsg(OTHER, OWNER, "ок", reply_to_message=timed)))
     await feed(upd(business_message=_bmsg(OTHER, OWNER, "ещё", reply_to_message=timed)))
     assert session.names().count("SendPhoto") == 1
+
+
+async def test_business_mute_burst(env, monkeypatch):
+    from aiogram.exceptions import TelegramRetryAfter
+
+    _, _, session, db, feed = env
+    await _connect_business(feed)
+    command = _bmsg(OTHER, OWNER, ".мут")
+    incoming = [_bmsg(OTHER, OTHER, value) for value in ("один", "два", ".мут", "   ")]
+    incoming.append(_bmsg(OTHER, OTHER, photo=[
+        {"file_id": "PH", "file_unique_id": "u", "width": 1, "height": 1}
+    ]))
+    request = session.make_request
+    attempts = []
+
+    async def delayed(bot, method, timeout=None):
+        if type(method).__name__ == "DeleteBusinessMessages":
+            mid = method.message_ids[0]
+            attempts.append(mid)
+            if mid == command["message_id"]:
+                # Telegram ещё не подтвердил удаление команды.
+                await asyncio.gather(*(feed(upd(business_message=m)) for m in incoming))
+            if mid == incoming[0]["message_id"] and attempts.count(mid) == 1:
+                raise TelegramRetryAfter(method, "Too Many Requests", retry_after=1)
+        return await request(bot, method, timeout)
+
+    monkeypatch.setattr(session, "make_request", delayed)
+    session.clear()
+    await feed(upd(business_message=command))
+    assert attempts.count(incoming[0]["message_id"]) == 2
+    deleted = [m.message_ids[0] for m in session.calls if type(m).__name__ == "DeleteBusinessMessages"]
+    assert sorted(deleted) == sorted(m["message_id"] for m in [command, *incoming])
+    assert not any("esgram" in t.lower() for t in session.texts())
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, ".размут")))
+    session.clear()
+    await feed(upd(business_message=_bmsg(OTHER, OTHER, "после размута")))
+    assert "DeleteBusinessMessages" not in session.names()
+
+
+async def test_business_mute_failed_delete(env, monkeypatch):
+    from aiogram.exceptions import TelegramForbiddenError
+    from bot.handlers import business
+
+    _, _, session, db, feed = env
+    await _connect_business(feed)
+    await feed(upd(business_message=_bmsg(OTHER, OWNER, ".мут")))
+    request = session.make_request
+
+    async def forbidden(bot, method, timeout=None):
+        if type(method).__name__ == "DeleteBusinessMessages":
+            raise TelegramForbiddenError(method, "not enough rights")
+        return await request(bot, method, timeout)
+
+    monkeypatch.setattr(session, "make_request", forbidden)
+    monkeypatch.setattr(business, "_mute_warnings", {})
+    session.clear()
+    for _ in range(2):
+        m = _bmsg(OTHER, OTHER, "тест")
+        await feed(upd(business_message=m))
+        assert (BC, OTHER, m["message_id"]) not in business._self_deleted
+    assert len(session.calls) == 1 and session.calls[0].chat_id == OWNER
+    assert "Удалять все сообщения" in session.texts()[0]
+    assert await db.is_business_muted(OWNER, OTHER)
+
+
+@pytest.mark.parametrize("method_name,reason,expected", [
+    ("SendDocument", "bot can't initiate conversation with a user", "Старт"),
+    ("SendDocument", "bot was blocked by the user", "заблокировал"),
+    ("SendPhoto", "forbidden", None),
+])
+async def test_business_archive_failure(env, monkeypatch, method_name, reason, expected):
+    from aiogram.exceptions import TelegramForbiddenError
+
+    _, _, session, _, feed = env
+    await _connect_business(feed)
+    request = session.make_request
+    failures = []
+
+    async def fail_peer(bot, method, timeout=None):
+        if type(method).__name__ == method_name and method.chat_id == OTHER:
+            failures.append(method)
+            raise TelegramForbiddenError(method, reason)
+        return await request(bot, method, timeout)
+
+    monkeypatch.setattr(session, "make_request", fail_peer)
+    session.clear()
+    m = _bmsg(OTHER, OTHER, photo=[
+        {"file_id": "PH", "file_unique_id": "u", "width": 1, "height": 1}
+    ])
+    await feed(upd(business_message=m))
+    await feed(upd(deleted_business_messages={
+        "business_connection_id": BC, "chat": m["chat"], "message_ids": [m["message_id"]],
+    }))
+    assert failures
+    assert any(type(c).__name__ == "SendDocument" and c.chat_id == OWNER for c in session.calls)
+    errors = [t for t in session.texts() if "Архив собеседнику" in t]
+    if expected:
+        assert len(errors) == 1 and expected in errors[0]
+    else:
+        assert not errors
+    assert any("Старт" in t for t in errors) == (expected == "Старт")
